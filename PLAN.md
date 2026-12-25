@@ -228,7 +228,7 @@ When a tasbih has no stored template, `startSession` runs **mic-only** with `tem
   | `balanced` | 0.50 | 0.30 | 3 (96 ms) | 6 (192 ms) | 240 | 4500 | 0.008 |
   | `relaxed` | 0.38 | 0.25 | 2 (64 ms) | 5 (160 ms) | 180 | 5000 | 0.004 |
 - **Fusion**: matches are passed to `FusionEngine` (`durationMs = 650f`, `templateMeanMotion = 0f`); `FusionEngine.muteAudioFor(...)` still suppresses self-chimes/TTS.
-- **Requires a brief pause** (`offsetChunks`) between repetitions; continuous zero-pause splitting without calibration is roadmap item §12.2 #4.
+- **Requires a brief pause** (`offsetChunks`) between repetitions; continuous zero-pause splitting without calibration is roadmap item §12.2 #3.
 
 #### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
 When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
@@ -270,7 +270,7 @@ Given canonical template $T[0 \dots M-1]$ with per-frame weights $w[0 \dots M-1]
 
 #### Local-Minimum Peak Picker & Guards
 A candidate `MatchEvent(modality, startNs, endNs, distance, confidence, durationMs)` is emitted when ALL hold:
-1. **Duration bound**: `spanMs in [0.60 * L0_ms, 1.60 * L0_ms]`.
+1. **Duration bound**: `spanMs in [0.50 * L0_ms, 1.75 * L0_ms]` (computed from actual elapsed timestamps, not a hardcoded FPS).
 2. **Threshold check**: `D(t) <= threshold`.
 3. **Local minimum confirmation**: Hold the best valley `(t_best, D_best)` until `lookaheadMs` (`160 ms`) elapses without a lower `D(t)` (prevents firing prematurely halfway through the last syllable!).
 4. **Modality activity gate**:
@@ -736,7 +736,7 @@ Execute phases strictly in order. Do not advance to the next phase until every e
 
 ### Phase 5 — On-Device Validation & Calibration Tuning Checklist
 Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD enabled:
-1. **Enrollment sanity**: Enroll *SubhanAllah* (4 reps) in ~15 seconds; verify `audioThresholdBal` and `lipThresholdBal` are non-zero and reasonable; verify instant test screen ticks on 1 aloud + 1 silent rep.
+1. **Enrollment sanity**: Enroll *SubhanAllah* (3 reps) in ~8–10 seconds; verify `audioThresholdBal` and `lipThresholdBal` are non-zero and reasonable; verify instant test screen ticks on 1 aloud + 1 silent rep.
 2. **Zero double-count test (`Auto`, quiet)**: Recite 33× out loud while facing front camera → counter reads `33` (±1), majority tagged `audio+lip`.
 3. **Silent lip-sync test (`Auto` & `Lips Only`)**: Recite 33× moving lips silently → counter reads `33` (±2); yawn 3×, smile 3×, turn head left/right 3× → `0` false counts.
 4. **Noisy environment test (`Auto` & `Mic Only`)**: Play car cabin/highway/AC noise nearby (or test in moving car) while reciting aloud → audio still tracks; drop voice to silent lips → lip engine continues counting seamlessly.
@@ -744,7 +744,7 @@ Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD en
 6. **Self-chime immunity**: Reach `33` with Voice/TTS milestone enabled → app announces `"33"` and does **not** jump to `34`.
 7. **Low-light & thermal check**: Cover front camera / dim room → status dot turns amber (`Dim Light`), audio continues counting; run 20-minute session → check device temperature & memory stability.
 8. **Uncalibrated zero-calibration startup**: On a fresh/uncalibrated tasbih, confirm `Auto` / `Mic Only` / `Lips Only` all work immediately without calibration (audible voice via VAD/RMS, silent lips via motion bursts, and fused `audio+lip` counts with no double-counting), and that optional Calibrate accepts short phrases in 3 reps.
-9. **Align / Calibrate preview & regression checks**: Tapping **Align** shows a live mirrored front-camera oval with status updates and auto-closes after 5 s; **Calibrate** advances after the 1.5 s lock, captures 4 reps, completes Step 3, and calibrating a **2nd** tasbih starts from a clean state; switching modes mid-session requests any missing permission; calibrating during an active session properly closes the prior SQLite session (`ended_at` set).
+9. **Align / Calibrate preview & regression checks**: Tapping **Align** shows a live mirrored front-camera oval with status updates and auto-closes after 5 s; **Calibrate** advances after the 1.0 s lock, captures 3 reps (including short phrases like *SubhanAllah*), completes Step 3, and calibrating a **2nd** tasbih starts from a clean state; switching modes mid-session requests any missing permission; calibrating during an active session properly closes the prior SQLite session (`ended_at` set).
 
 ---
 
@@ -763,11 +763,11 @@ Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD en
 
 ---
 
-## 12. Audit Findings, Applied Fixes (v0.1.2) & Further Development Roadmap
+## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.3) & Further Development Roadmap
 
-### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`
+### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.3`
 
-An on-device review after `0.1.0` / `0.1.1` identified the following real-world issues — all of which have been implemented in `0.1.2` (do **not** revert these changes). Pure-Kotlin components (`VoiceUtteranceCounter`, `LipLandmarkExtractor`) have unit-test coverage; camera, module lifecycle, and UI fixes are verified by build/typecheck and the on-device checklist rather than automated tests.
+An on-device review after `0.1.0` / `0.1.1` / `0.1.2` identified the following real-world issues — all of which have been implemented through `0.1.3` (do **not** revert these changes). Pure-Kotlin components (`VoiceUtteranceCounter`, `LipUtteranceCounter`, `LipLandmarkExtractor`, `SubsequenceDtwMatcher`, `TemplateBuilder`) have unit-test coverage; camera, module lifecycle, and UI fixes are verified by build/typecheck and the on-device checklist rather than automated tests.
 
 | Area | Root Cause Found | Fix Applied |
 |---|---|---|
@@ -780,6 +780,8 @@ An on-device review after `0.1.0` / `0.1.1` identified the following real-world 
 | **2nd tasbih calibration race & lost sensitivity** | `enrollment.progress` was never cleared after saving, so calibrating a 2nd tasbih triggered `startVerification` on mount with the previous template; Step 3 sensitivity was never saved; enrollment warnings vanished after 100 ms; screen could sleep mid-enrollment; volume keys were eaten during enrollment. | Cleared enrollment state on start/save/cancel/unmount, saved Step 3 `sensitivity` via `updateTasbihAction`, persisted enrollment warnings for 2.5 s, added `keep-awake` to `enroll/[id].tsx`, and kept `VolumeKeyDispatcher.activeSession = false` during enrollment. |
 | **Settings sensitivity ignored & mode-switch permissions** | `tasbihs.sensitivity` is `NOT NULL DEFAULT 'balanced'`, so `tasbih.sensitivity ?? settings.sensitivity` always ignored Settings; `setMode()` didn't request missing permissions mid-session; calibrating during an active session left `ended_at = NULL` in History. | Applied `settings.sensitivity` unless a calibrated tasbih has a custom override, forwarded Settings sensitivity live to native, requested permissions in `setMode()`, and closed active SQLite sessions before starting enrollment. |
 | **Alignment modal, TTS mute, VAD reset & UI polish** | `FramingCheckModal` never auto-closed at 0s and could leak camera if closed during permission prompt; first-time TTS init could outlast the initial audio mute window; `SileroVadEngine` never reset state after >10s silence; `AudioCaptureController` passed partial reads `<512`; duplicated non-dismissible error banner; `DiagnosticOverlay` overlapped Start/Pause; hardcoded 320px chart / 296px ring. | Fixed all of the above (`FramingCheckModal.tsx`, `MilestoneAnnouncer.kt`, `FusionEngine.kt`, `SileroVadEngine.kt`, `AudioCaptureController.kt`, `_layout.tsx`, `DiagnosticOverlay.tsx`, `history.tsx`, `index.tsx`). |
+| **Calibration-free lip-sync & Auto-Fusion (`0.1.3`)** | Uncalibrated tasbihs were forced into mic-only mode, so users could not use silent lip-sync or Auto-Fusion without completing a calibration session first. | Added `LipUtteranceCounter.kt` (time-based, FPS-independent lip articulation burst detector with `LipArtifactFilter` yawn/smile/quality vetoes) + time-bounded `lipMotionRms` / `instantMotionRms` / `articulationActivity` in `LipLandmarkExtractor.kt`. Uncalibrated sessions now support `Auto`, `Mic`, and `Lips` out of the box with zero double-counting and still-lips anti-radio veto (`TasbihDetectorModule.kt`, `useTasbihStore.ts`, `index.tsx`, `tasbihs.tsx` `"Ready"` badge). |
+| **Short-phrase enrollment failure & low-FPS lip DTW rejection (`0.1.3`)** | Short phrases like *SubhanAllah* failed enrollment with `"Repetition too short"` (`duration < 350 ms`, `audioSlice < 4`, `lipSlice < 8` on ~10–15 FPS Android cameras), and `SubsequenceDtwMatcher` computed `spanMs = spanFrames * 40f` (hardcoded 25 FPS), rejecting valid lip matches on slower cameras. | Lowered enrollment to **3 reps**, 1.0 s align lock (`lumaScore >= 0.5`), 120 ms minimum rep duration, `>= 2` audio & `>= 2` lip frames, and `45%/32%` VAD hysteresis; updated `TemplateBuilder.kt` to measure actual `lipFrameMs` from timestamps and `SubsequenceDtwMatcher.kt` to compute `spanMs` from actual elapsed timestamps (`0.50×–1.75×` bounds). |
 
 ---
 
@@ -788,35 +790,34 @@ An on-device review after `0.1.0` / `0.1.1` identified the following real-world 
 Prioritized tasks for the next development & field-testing iterations:
 
 #### P0 — On-Device Verification & Real-Car Tuning
-1. **Camera Preview & Face Landmarker Hardware Check**:
-   - Install `dist/tasbih-0.1.2-release.apk` on a physical Android phone and verify:
-     - Tapping **Align** opens the live mirrored front-camera oval, updates status (`Lips Ready ✓` / `Turned` / `Dim Light`), and auto-closes after 5s.
-     - Tapping **Calibrate** renders the live preview oval, advances automatically to Step 2 after 1.5s lock, captures 4 reps, and completes Step 3 verification — then calibrate a **2nd** tasbih to verify clean state reset.
-     - If any specific phone OEM still shows a black `PreviewView` or `cameraError` in the Align modal, check `adb logcat -s CameraX:* PreviewView:* TasbihDetector:*` — consider testing `PreviewView.ImplementationMode.PERFORMANCE` fallback on non-Modal views and verifying `LifecycleOwner` state after runtime permission dialogs resume `MainActivity`.
-2. **Uncalibrated Voice-Only Field Tuning (`VoiceUtteranceCounter.kt`)**:
-   - Test uncalibrated **Start (Voice)** in both a quiet room and a moving car (AC on, highway speed) across short phrases (*SubhanAllah*, *Alhamdulillah*, *Allahu Akbar*, *Astaghfirullah*).
-   - Tune `onsetVad`, `offsetVad`, `offsetChunks` (currently 192 ms balanced / 160 ms relaxed / 256 ms strict), and `minPeakRms` using the Diagnostic HUD if fast continuous recitations merge two reps or loud road noise causes false triggers.
-3. **Calibrated Auto-Fusion & Silent Lip-Sync Validation**:
-   - Run the full Phase 5 checklist (§10) with the fixed 480-sample overlap in `OpenWakeWordEmbeddingExtractor` and frame-0 `restingMean` in `LipLandmarkExtractor`. Verify calibrated `audioThresholdBal` / `lipThresholdBal` distributions across at least 3 different phrases and adjust the `1.65×` multiplier or clamp bounds if needed.
+1. **Zero-Calibration Lip-Sync & Auto-Fusion Field Tuning (`LipUtteranceCounter.kt` & `VoiceUtteranceCounter.kt`)**:
+   - Install `dist/tasbih-0.1.3-release.apk` on a physical Android phone and verify **without calibrating**:
+     - **Auto mode**: speak *SubhanAllah* 10× aloud → counts 10 with zero double-counts; drop to silent lip movement 10× → continues counting cleanly; yawn / smile / look away → `0` false counts.
+     - **Lips Only mode**: move lips silently on short phrases (*SubhanAllah*, *Allahu Akbar*) at real camera FPS (check `lipMotionRms`, `yaw`/`pitch`, and `luma` in the Diagnostic HUD; check `cameraFps` in status logs if needed). If subtle silent lip motion misses counts or ambient jaw movement false-triggers, tune `onsetActivity`, `offsetActivity`, `offsetHoldMs`, and `minPeakMotion` in `LipUtteranceCounter.kt`.
+     - **Mic Only mode**: test in quiet room and moving car (AC on, highway speed); tune `onsetVad`, `offsetVad`, `offsetChunks`, and `minPeakRms` in `VoiceUtteranceCounter.kt` if needed.
+2. **Optional 3-Rep Calibration & Calibrated DTW Verification**:
+   - Verify **Align** opens the live front-camera oval, updates status, and auto-closes after 5s.
+   - Verify **Calibrate** locks quickly, accepts short *SubhanAllah* reps cleanly across 3 reps, completes Step 3 verification (1 aloud + 1 silent), and cleanly resets when calibrating a **2nd** tasbih.
+   - Verify calibrated `audioThresholdBal` / `lipThresholdBal` and FPS-adaptive `SubsequenceDtwMatcher` across ≥3 phrases (adjust `1.65×` multiplier or clamps if needed).
 
 #### P1 — Driving & Usability Enhancements
-4. **Continuous Back-to-Back Splitting in Uncalibrated Voice Mode**:
+3. **Continuous Back-to-Back Splitting in Uncalibrated Voice Mode**:
    - Currently `VoiceUtteranceCounter` requires a brief ~160–192 ms pause/breath dip between repetitions. Add an optional **rhythmic/energy-dip peak splitter** (or adaptive phrase-cadence estimator after the first 2–3 repetitions) so users who recite continuously without pausing in uncalibrated voice-only mode still get accurate counts.
-5. **Background / Navigation-Friendly Counting (Android Foreground Service)**:
+4. **Background / Navigation-Friendly Counting (Android Foreground Service)**:
    - Drivers frequently switch to Google Maps / Waze or turn off the screen. Add an optional Android `ForegroundService` (`foregroundServiceType="microphone"`, plus manifest permissions `FOREGROUND_SERVICE_MICROPHONE` for Android 14+ and `POST_NOTIFICATIONS` for Android 13+) with a persistent media-style notification showing live count + `+1` / `-1` / `Pause` actions so voice counting survives app backgrounding and screen lock. Camera must remain foreground-only per Android privacy rules: when the app backgrounds in calibrated `Auto` mode, explicitly degrade to mic-only/voice counting (and define whether the still-lips veto is skipped with no lip frames), then restore the camera + fusion mode on return to foreground.
-6. **Instant Pause/Resume (Cache ONNX Sessions)**:
+5. **Instant Pause/Resume (Cache ONNX Sessions)**:
    - Currently `stopAudioPipeline()` closes `SileroVadEngine` and `OpenWakeWordEmbeddingExtractor` on every Pause and reloads ~4.6 MB of audio ONNX models from assets on Resume (plus ~3.8 MB `face_landmarker.task` in calibrated Auto mode). Keep sessions warm across Pause/Resume (only calling `.reset()` on pause and `.close()` in `OnDestroy` or on low-memory trim) for instantaneous start/pause response.
-7. **Per-Tasbih Sensitivity & Calibration Diagnostics UI**:
+6. **Per-Tasbih Sensitivity & Calibration Diagnostics UI**:
    - Expose per-tasbih sensitivity editing (`Default` / `Strict` / `Balanced` / `Relaxed`) in the **Tasbihs** tab edit modal (matching the DB column `tasbihs.sensitivity`) and show enrollment quality metadata (phrase duration, audio/lip self-distance) so users know when re-calibrating in quieter conditions will improve accuracy.
-8. **Optional Stage-0 Neural Denoiser for Highway Driving**:
+7. **Optional Stage-0 Neural Denoiser for Highway Driving**:
    - If real highway testing shows uncalibrated voice or openWakeWord embeddings degrading under strong AC/wind noise, wire `gtcrn_simple.onnx` (`k2-fsa/sherpa-onnx`, Apache-2.0) as an optional toggleable pre-denoiser in the `TasbihDetectorModule` audio pipeline (`handleRawAudioChunk`, on `audioDspExecutor`) before VAD/mel extraction (keep `BiquadHighPassFilter` as default lightweight path). Also update `scripts/fetch-models.sh` + SHA-256 checksums and the §2 bill-of-materials footprint (~7.6 MB → ~9 MB) if adopted.
 
 #### P2 — Reliability, Backup & Release Hardening
-9. **Offline Backup / Export & Restore**:
+8. **Offline Backup / Export & Restore**:
    - Add a local JSON export/import in Settings (via Android Storage Access Framework / share sheet, 100% offline) to back up tasbih profiles, enrolled templates, daily counts, and session history across phone changes.
-10. **R8 / ProGuard Keep Rules for Minified Releases**:
+9. **R8 / ProGuard Keep Rules for Minified Releases**:
     - `build.sh` currently passes `-Pandroid.enableMinifyInReleaseBuilds=false` (overriding `android.enableMinifyInReleaseBuilds=true` in `gradle.properties`) to avoid stripping JNI/reflection classes. Add verified keep rules for `com.google.mediapipe.**`, `ai.onnxruntime.**`, `androidx.camera.**`, and `expo.modules.tasbihdetector.**`. Because `/android/` is gitignored and regenerated by `expo prebuild`, store the canonical rules in a tracked file and copy/patch them into `android/app/proguard-rules.pro` from `build.sh` (or via an Expo config plugin) so they survive clean prebuilds; then remove the build.sh override to safely re-enable R8 minification + resource shrinking.
-11. **Automated Native Pipeline Integration Tests**:
+10. **Automated Native Pipeline Integration Tests**:
     - Add JVM/instrumented tests covering:
       - `OpenWakeWordEmbeddingExtractor` 480-sample overlap continuity (bit-exact 8 mel frames per 80 ms step).
       - `TasbihDetectorModule` uncalibrated vs calibrated session lifecycles and enrollment rep segmentation.
