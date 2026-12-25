@@ -233,16 +233,16 @@ When a tasbih has no stored template, `template = null` still supports `Auto` / 
 #### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
 When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
 - **Lip-only activity signal (v0.1.7)**: `LipLandmarkExtractor` uses a focused 9-channel lip/speech set (`0 marInner, 1 marOuter, 4 LAR, 8 jawOpen ×0.75, 10 mouthFunnel, 11 mouthPucker, 12 mouthPress, 16 mouthLowerDown, 17 mouthUpperUp`) with **top-3 mean** of abs time-normalized deltas (`instantMotionRms`) and abs baseline-centered displacement. A single low-lag 2-frame `[0.30, 0.70]` raw smoothing is applied (no second EMA); `articulationActivity = max(lipVelocity, 0.70 * lipTop3Displacement)`. `lipMotionRms` is a time-bounded ~300 ms RMS of `lipVelocity`. Resting baseline uses time-normalized `alpha = 1 - exp(-dt/tau)` (400 ms warmup over first 1.5 s of low-velocity idle frames, then 3000 ms drift while idle) and is frozen by `setSpeechActive(...)` during active utterances. Head pose uses proper rotation decomposition (`atan2(-r20, √(r00²+r10²))`, `atan2(r21, r22)`) with relaxed yaw 48° / pitch 42° limits. Camera analysis prefers `640×480`, confidence `0.45/0.35/0.35`, and `lumaScore = ((luma - 0.04) / 0.14)`.
-- **Additive noise floor**: a rolling ~2.5 s window of strictly idle samples (`!inUtterance && !aborted && activity < effectiveOnset`) yields a 25th-percentile resting floor; effective onset = `max(onsetActivity, floor + onsetMargin)`, effective offset = `max(offsetActivity, floor + offsetMargin)`, effective min peak = `max(minPeakMotion, floor + peakMargin)`. Tightened v0.1.8 balanced margins = `0.012 / 0.006 / 0.016`; relaxed ≈0.67×, strict ≈1.4×.
+- **Additive noise floor**: a rolling ~2.5 s window of strictly idle samples (`!inUtterance && !aborted && activity < effectiveOnset`) yields a 25th-percentile resting floor; effective onset = `max(onsetActivity, floor + onsetMargin)`, effective offset = `max(offsetActivity, floor + offsetMargin)`, effective min peak = `max(minPeakMotion, floor + peakMargin)`. v0.1.9 cold-start burst detector (active only until 3 consistent lip reps lock streaming DTW) uses balanced margins `0.008 / 0.005 / 0.012` and closed lips alone no longer count as rest (`|| marCentered <= 0.015` removed; bilabial closure requires a real dip after ≥420 ms).
 - **Time-based hysteresis + closure valley splitter**: onset when `articulationActivity >= effectiveOnset` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based. While active and elapsed ≥420 ms, an 80 ms+ lip closure valley (`activity <= 1.25 * effectiveOffset` or `|features[0]| <= 0.015`) followed by rising activity finalizes and emits the completed repetition and starts the next one, so back-to-back silent recitations with 100–120 ms closures count 5-for-5 instead of merging into `long_speech`.
 - **Calibrated sessions too**: generic lip-burst counting is also used when a template exists, so silent lip reading does not silently fail on stale/mismatched lip templates. In uncalibrated AUTO, a rejected spoken phrase suppresses overlapping lip counts only when it was loud speech (`confidence >= 0.75 && peakRms >= 0.04`), never for soft whispers/noise.
 - **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; peak energy includes `articulationActivity` so slow silent mouthing is not rejected as flat-line. Segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
 - **Sensitivity presets**:
   | Preset | onsetActivity | offsetActivity | onsetHoldMs | offsetHoldMs | minDurationMs | maxDurationMs | minPeakMotion | minVisualQuality |
   |---|---|---|---|---|---|---|---|---|
-  | `strict` | 0.036 | 0.017 | 90 | 190 | 300 | 3000 | 0.026 | 0.30 |
-  | `balanced` | 0.026 | 0.012 | 60 | 150 | 220 | 3000 | 0.018 | 0.20 |
-  | `relaxed` | 0.018 | 0.008 | 40 | 120 | 160 | 4000 | 0.012 | 0.12 |
+  | `strict` | 0.028 | 0.014 | 90 | 190 | 300 | 3000 | 0.020 | 0.30 |
+  | `balanced` | 0.018 | 0.010 | 60 | 150 | 220 | 3000 | 0.012 | 0.20 |
+  | `relaxed` | 0.012 | 0.007 | 40 | 120 | 160 | 4000 | 0.008 | 0.12 |
 - **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`. Camera luma falls back to the last computed frame value instead of `0f` when metadata is briefly missing, preventing visual-quality blackout.
 
 #### G. Zero-Calibration Auto Phrase Pattern Matcher (`AutoPhraseMatcher.kt`)
@@ -892,3 +892,106 @@ Field testing after the head-pose fix (`atan2` + 48°/42° limits) and lip-only 
      - Back-to-back silent *SubhanAllah*s with only `100–120 ms` lip closures counting 5-for-5 (no merge / no `long_speech` abort).
      - Frame-0 open-mouth start converging rapidly within `< 1.5 s` instead of locking into `long_speech`.
      - Yawn, smile, and continuous flat chewing still rejected.
+
+---
+
+### 12.4 Continuous Self-Learning Audio + Lip Pattern Architecture (Implemented in v0.1.9)
+
+Field testing through `v0.1.8` proved a fundamental limit of scalar motion-threshold lip counting (`LipUtteranceCounter`): lowering scalar thresholds causes false counts on twitches/swallows (`v0.1.7`), while raising them (`v0.1.8`: `onsetActivity = 0.026`, `minPeakMotion = 0.018`) makes lip reading miss gentle silent recitations again. Meanwhile, the current codebase has **5 architectural gaps** that prevent lip & audio detection from learning and improving over use:
+
+**Review outcome (v0.1.9 implementation):** agreed with all 5 audited gaps and implemented the `AdaptivePatternLearner` architecture with these concrete choices:
+- All three immediate bug fixes are in: `LipUtteranceCounter` no longer treats closed lips alone as rest (bilabial pause requires a real activity dip after ≥420 ms); cold-start balanced thresholds are lowered (`0.018 / 0.008 / 0.012`); loud-rejected-speech lip veto now requires `confidence >= 0.72 && peakRms >= 0.035 && durationMs >= 300`; and `SubsequenceDtwMatcher.visualDistance` projects 24-dim lip features onto the focused 15-dim lip-speech subspace (9 centered articulator dims + 6 delta dims).
+- `AdaptivePatternLearner.kt` owns both modalities: 6-candidate outlier-resistant seed clustering (`>=3` mutually consistent reps, duration ratio `0.65–1.55`, pairwise DTW `<= 0.36` audio / `<= 0.34` lip), locked streaming `SubsequenceDtwMatcher` for both audio and lips (blind `LipUtteranceCounter` counts are disabled once the lip pattern locks), cross-modal audio→lip teacher and lip→audio near-miss rescue, decaying EMA-DBA refinement with Welford distance statistics (`threshold = clamp(mu + 2.2 sigma, 0.18–0.46 audio, 0.16–0.46 lip)`), and a 5 s deferred refinement buffer so manual `-1` can discard the just-counted exemplar and tighten the triggering modality by ×0.94 (down to floors 0.12 audio / 0.10 lip).
+- `AutoPhraseMatcher` is kept as a backward-compatible facade over the learner.
+- Patterns persist automatically to `tasbihs.template_json` via `onTemplateUpdated` (partial audio-only / lip-only V1 templates supported; `parseTemplate()` accepts either non-empty array), `saveLearnedTemplate` preserves `enrolled_at`, the Tasbihs tab shows learned rep status + one-tap **Reset Pattern**, and a running `-1` button feeds manual undo while driving.
+- Seven JVM tests in `AdaptivePatternLearnerTest.kt` cover outlier rejection, audio→lip teaching + zero-pause streaming DTW, unsupervised lip learning, online refinement, near-miss resilience, manual undo, and partial-template JSON round-trip.
+
+#### Audit of Current Gaps in `v0.1.8`
+1. **Lip templates are dead code — lips never learn or use DTW (`TasbihDetectorModule.kt`)**:
+   - Even when a tasbih has a stored `lipTemplate`, `handleFaceFrame()` ignores `lipMatcher` (`SubsequenceDtwMatcher`) completely and always falls back to blind `LipUtteranceCounter` scalar bursts.
+   - `AutoPhraseMatcher.kt` learns **audio only**, never captures synchronized lip trajectories, freezes after rep 3 (never refines across reps 4..100+), performs no pairwise consistency check on reps 1–3 (a single cough/radio snippet can poison the template), and throws everything away on Pause/Start.
+2. **Premature bilabial valley bug (`LipUtteranceCounter.kt:183`)**:
+   - `val inValley = activity <= effOffset * 1.25f || marCentered <= 0.015f` treats any closed-lip consonant/pucker frame (`Sub-`, `/b/`, `/m/`, `/f/` where `marInner ≈ 0`) as rest whenever `activity < effOnset`, chopping off subtle silent phrases and rejecting them as `duration` / `low_motion`.
+3. **Collateral whisper/noise lip veto bug (`TasbihDetectorModule.kt:714`)**:
+   - `val loudRejectedSpeech = match.confidence >= 0.60f && (match.peakRms >= 0.012f || match.durationMs >= 300f)` uses `||` instead of `&&`, so *any* 300 ms+ soft whisper/breath still sets `lastPhraseMismatchStartNs/EndNs` and vetoes simultaneous valid lip counts in `Auto` mode.
+4. **No cross-modal teaching (Audio → Lips or Lips → Audio)**:
+   - When the user recites aloud 3–10× in `Auto` mode, we have exact ground-truth timestamps `[startNs, endNs]` for every spoken repetition **and** the synchronized lip frames in `lipHistory`, yet we discard those lip trajectories instead of using them to automatically teach and sharpen the lip pattern!
+5. **No persistence of learned patterns or user-correction feedback (`-1` undo)**:
+   - Learned patterns are not saved to `tasbihs.template_json` in SQLite, so every drive starts cold, and manual `-1` corrections are ignored by the detector instead of tightening false-positive thresholds.
+
+---
+
+#### Corrective Architecture: Online Self-Learning Audio-Visual Pattern Engine (`AdaptivePatternLearner.kt`)
+
+Because a user repeats the **same 1–2 s tasbih 33×–100×** across sessions, both audio and lip detection should **automatically learn the phrase's temporal waveform during normal use, switch to streaming `SubsequenceDtwMatcher` once learned, continuously refine on every trusted repetition, and persist across sessions in SQLite** — with **zero required calibration screen**.
+
+##### 1. Immediate Bug Fixes in `v0.1.8` (Do First)
+- **`LipUtteranceCounter.kt`**: Remove `|| marCentered <= 0.015f` from `inValley` (line 183). Only check `activity <= effOffset * 1.25f` for rest/valley detection (use `marCentered <= 0.015f` *only* alongside a real activity dip `activity < effOnset * 0.75f` after `>= 420 ms` in the closure splitter). Lower cold-start `balanced` thresholds slightly (`onsetActivity = 0.018f`, `onsetMargin = 0.008f`, `minPeakMotion = 0.012f`) since cold-start burst detection will only run until 3 consistent lip reps lock the DTW pattern!
+- **`TasbihDetectorModule.kt`**: Fix line 714 to require **both** high confidence and loud RMS (`match.confidence >= 0.72f && match.peakRms >= 0.035f && match.durationMs >= 300f`) before setting `lastPhraseMismatchStartNs/EndNs`.
+- **Focused Lip DTW Feature Vector**: When computing visual DTW distances in `TemplateBuilder` / `SubsequenceDtwMatcher`, weight or project onto the focused lip-speech channels (the 9 centered articulator dims `LIP_ACTIVITY_DIMS` + their 6 time-normalized velocity dims = **15 dims** — or per-dim weights zeroing noisy `mwrOuter`/`jawDrop`/`mouthStretch` in `visualDistance`) so subtle silent lip shapes aren't drowned out by whole-face/width jitter.
+
+##### 2. Two-Stage Automatic Learning Lifecycle (Per Tasbih, Both Audio & Lips Independently)
+Each tasbih maintains an **audio pattern** and a **lip pattern** that can be learned **independently or together**:
+
+- **Stage 0 — Cold Start (`sampleCount < 3`, no saved template for that modality yet)**:
+  - **Audio**: `VoiceUtteranceCounter` counts spoken reps and feeds `(startNs, endNs, audioSpan)` into `AdaptivePatternLearner.observeAudioCandidate(...)`.
+  - **Cross-Modal Teacher (Audio → Lips)**: Whenever an audio count is accepted *and* `lipHistory[startNs - 120ms .. endNs + 120ms]` has `>= 4` valid face frames (`meanVisualQuality >= 0.35`, `maxLipMotion >= 0.012`), automatically feed that lip trajectory as a **labeled lip exemplar** into `AdaptivePatternLearner.observeLipExemplar(...)`! After just 3 spoken reps facing the phone, **silent lip-sync is automatically trained without ever opening Calibrate**.
+  - **Unsupervised Silent Lip Discovery (Lips Only / Silent Start)**: When counting silently with no audio, `LipUtteranceCounter` segments candidate lip bursts and feeds their feature trajectories into `AdaptivePatternLearner.observeLipCandidate(...)`.
+  - **Outlier-Resistant Seed Clustering (Fixes Poisoning)**: Keep up to `6` recent candidate exemplars before locking. Lock the initial DBA template **only when a mutually consistent cluster of `>= 3` candidates exists** where every pair has duration ratio in `[0.65, 1.55]` and normalized DTW distance `<= maxSeedDist` (`0.36` audio / `0.34` lip). Any single cough, radio snippet, or random mouth twitch is automatically left out of the cluster and never poisons the template!
+
+- **Stage 1 — Pattern-Locked Streaming DTW (`sampleCount >= 3`, or loaded immediately from SQLite on session start)**:
+  - **Activate streaming `SubsequenceDtwMatcher` for BOTH Audio AND Lips** (`audioMatcher` and `lipMatcher`) in `TasbihDetectorModule.kt`!
+    - **Why this fixes lip-sync fundamentally**:
+      1. Streaming `SubsequenceDtwMatcher` has **free subsequence start**, natively counting **zero-pause back-to-back silent recitations** without needing artificial pauses or fragile valley splits.
+      2. Cosine + amplitude DTW matches the **exact multi-syllable lip waveform** (*Sub-haa-nal-lah*), catching gentle silent lip movements even when scalar amplitude is small, while rejecting twitches, swallowing, smiles, yawns, and other words.
+      3. Once `lipMatcher` is active, **disable blind `LipUtteranceCounter` count emission** (keep `LipUtteranceCounter` only as a diagnostic / speech-active hint for `restingMean` freezing) — eliminating the threshold vs false-positive tradeoff!
+    - **Audio dual-path during early Stage 1**: Run streaming `audioMatcher` (handles zero-pause continuous speech) alongside `VoiceUtteranceCounter` (verified by `audioTemplate` DTW, deduplicated by `FusionEngine`) so both paused and back-to-back audio recitations are caught seamlessly.
+
+##### 3. Continuous Online Refinement Over Use (Improves from Rep 3 → 33 → 100+)
+Every session should make the tasbih's audio and lip models sharper and better adapted to the user's real voice, lighting, and car mount:
+
+- **Trusted Online DBA Update (`AdaptivePatternLearner.refine(...)`)**:
+  - Trigger refinement **only on trusted exemplars** (never on borderline/noisy hits):
+    1. **Cross-modal confirmed counts (`audio+lip`)** — highest trust (both mic and camera independently agreed).
+    2. **High-confidence single-modality matches** (`distance <= 0.80 * threshold`, duration within `[0.75, 1.30] * L0`, passing VAD / `LipArtifactFilter`).
+    3. **Cross-modal rescue learning (Near-Miss Adaptation)**:
+       - If **Audio** counts cleanly while the face is clearly visible (`meanVisualQuality >= 0.50`, `maxLipMotion >= 0.012`), and **`lipMatcher` narrowly missed** (`lipDist in (threshold, 1.40 * threshold]`): feed the synchronized lip span into the lip updater as a trusted exemplar and gently adapt `lipThresholdBal` upward toward the observed distance (within safe clamp `[0.16, 0.48]`). This automatically adapts silent lip-sync to new lighting, beard/glasses, or a different dashboard mount!
+       - Symmetrically, if **Lips** count with high confidence while VAD detected speech that narrowly missed `audioThreshold` (`audioDist in (threshold, 1.35 * threshold]`), adapt `audioTemplate` / `audioThresholdBal` to the new cabin noise profile!
+  - **Decaying EMA-DBA Blend** (runs on `fusionExecutor` every 3–5 trusted counts or on pause, `< 2 ms`):
+    - DTW-align the new exemplar sequence $X$ to the current template $T$, then blend each frame:
+      $$T_{\text{new}}[i] = (1 - \beta) \, T_{\text{old}}[i] + \beta \, \text{aligned}(X)[i], \qquad \beta = \max\!\left(0.05, \; \frac{1}{n + 2}\right)$$
+      (L2-renormalize each frame for audio embeddings).
+    - Increment `sampleCountAudio` / `sampleCountLip`, update running Welford mean/std of trusted match distances $(\mu_d, \sigma_d)$, update median duration $L_0$ and `lipMeanMotion`, and recompute balanced threshold:
+      $$\theta_{\text{bal}} = \text{clamp}(\mu_d + 2.2\,\sigma_d, \; \theta_{\min}, \; \theta_{\max})$$
+      (`audio`: `[0.18, 0.46]`; `lip`: `[0.16, 0.46]`), then hot-update `audioMatcher` / `lipMatcher` thresholds immediately!
+- **Negative Feedback from Manual `-1` Undo**:
+  - Add a native method `notifyManualAdjust(delta: Int)` (called from `useTasbihStore.manualAdjust(-1)` during an active session).
+  - If `-1` occurs within `5 s` of the most recent automatic count:
+    1. Discard that event from any pending online exemplar buffer (do not learn from it!).
+    2. Gently tighten the triggering modality's balanced threshold (`threshold *= 0.94f`, clamped above floor) so repeated false triggers self-correct automatically.
+
+##### 4. Automatic Persistence Across Sessions (SQLite) & Simple UX
+- **Backward-compatible `TasbihTemplateV1` metadata extension** (`TasbihDetector.types.ts` + `TemplateSerializer.kt`):
+  - Add optional fields (defaulting cleanly when absent in existing V1 JSON):
+    - `sampleCountAudio?: number` (0 if audio not yet learned)
+    - `sampleCountLip?: number` (0 if lip not yet learned)
+    - `audioDistMean?: number`, `audioDistStd?: number`
+    - `lipDistMean?: number`, `lipDistStd?: number`
+    - `autoLearned?: boolean`
+  - Allow **partial templates** (e.g., `audioTemplate` populated while `lipTemplate` is still empty if the user only used `Mic Only` so far, or `lipTemplate` populated while `audioTemplate` is empty if the user only used `Lips Only`!). Update `parseTemplate()` in `detectorBridge.ts` and `TasbihDetectorModule.kt` so either modality can be non-empty independently.
+- **Native → JS Persistence Event (`onTemplateUpdated`)**:
+  - Emit `onTemplateUpdated({ tasbihId, template })` whenever a modality first locks (rep 3), every ~5–10 trusted refinements, and on `stopSession()` if updated.
+  - `useTasbihStore` saves it directly into `tasbihs.template_json` in SQLite (no UI interruption!). Next session loads it immediately so **detection starts accurate from Rep #1 and improves every drive**.
+- **UI Clarity (`tasbihs.tsx`, `index.tsx`, `DiagnosticOverlay.tsx`)**:
+  - On each tasbih card in `Tasbihs` tab: show concise learned status — e.g. `Ready (Auto-learns)` → `Voice · 12 reps` / `Voice + Lips · 38 reps` — plus a one-tap **`Reset Pattern`** button (clears `template_json = NULL`) if the user wants to re-learn from scratch. Keep manual `Calibrate` purely optional.
+  - In `DiagnosticOverlay.tsx`: show `lipMode` (`learn` vs `dtw`), `lipSamples` / `audSamples`, `lDtw / lThr`, `aDtw / aThr`, `lipAct`, `fps`, and `veto` so real-device behavior is 100% transparent.
+
+##### 5. Required Unit Tests & Acceptance Criteria
+- **`AdaptivePatternLearnerTest.kt`** (new JVM JUnit suite):
+  1. **Outlier rejection on cold start**: Feed 1 random/cough rep + 3 consistent *SubhanAllah* reps → outlier is discarded, template locks on the 3 consistent reps, and a 4th *SubhanAllah* matches while a different phrase is rejected.
+  2. **Cross-modal Audio → Lip teaching**: 3 spoken reps with synchronized lip trajectories automatically produce a ready `lipTemplate`; subsequent silent lip-only frames match via streaming `SubsequenceDtwMatcher` even with **zero pause** between reps.
+  3. **Unsupervised silent Lip → Lip learning**: 3 consistent silent lip bursts lock a `lipTemplate` without any audio; a random twitch/yawn does not lock or match.
+  4. **Online improvement over use**: Starting from a slightly noisy 3-rep template, feeding 10 clean repetitions narrows self-distance and improves separation between target phrase and non-target phrase.
+  5. **Near-miss cross-modal adaptation**: An audio-confirmed repetition whose lip trajectory slightly exceeds `lipThreshold` updates the lip template/threshold so the next silent repetition matches.
+  6. **Manual `-1` undo feedback**: Calling `notifyFalsePositive()` within 5 s discards the buffered exemplar and tightens the triggering modality's threshold.
+  7. **Partial template serialization round-trip**: Audio-only and lip-only learned templates serialize/deserialize cleanly through `TemplateSerializer` and `parseTemplate()`.

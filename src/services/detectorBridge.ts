@@ -9,10 +9,11 @@ import type {
   DiagnosticEvent,
   EnrollmentProgressEvent,
   HardwareAdjustEvent,
-  TasbihTemplateV1,
+  TemplateUpdatedEvent,
 } from '../../modules/tasbih-detector';
 
 export { TasbihDetector };
+export { parseTemplate } from './templateParser';
 
 export interface DetectorEventHandlers {
   onCount?: (event: CountEvent) => void;
@@ -21,6 +22,7 @@ export interface DetectorEventHandlers {
   onEnrollmentProgress?: (event: EnrollmentProgressEvent) => void;
   onDiagnostic?: (event: DiagnosticEvent) => void;
   onHardwareAdjust?: (event: HardwareAdjustEvent) => void;
+  onTemplateUpdated?: (event: TemplateUpdatedEvent) => void;
 }
 
 /** Subscribes to all native detector events; returns an unsubscribe function. */
@@ -33,6 +35,7 @@ export function subscribeDetectorEvents(handlers: DetectorEventHandlers): () => 
     TasbihDetector.addListener('onEnrollmentProgress', handlers.onEnrollmentProgress ?? noop),
     TasbihDetector.addListener('onDiagnostic', handlers.onDiagnostic ?? noop),
     TasbihDetector.addListener('onHardwareAdjust', handlers.onHardwareAdjust ?? noop),
+    TasbihDetector.addListener('onTemplateUpdated', handlers.onTemplateUpdated ?? noop),
   ];
   return () => {
     for (const sub of subs) {
@@ -43,21 +46,6 @@ export function subscribeDetectorEvents(handlers: DetectorEventHandlers): () => 
       }
     }
   };
-}
-
-export function parseTemplate(json: string | null | undefined): TasbihTemplateV1 | null {
-  if (!json) return null;
-  try {
-    const parsed = JSON.parse(json) as Partial<TasbihTemplateV1>;
-    if (!parsed || parsed.version !== 1) return null;
-    if (!Array.isArray(parsed.audioTemplate) || parsed.audioTemplate.length === 0) return null;
-    if (!Array.isArray(parsed.lipTemplate) || parsed.lipTemplate.length === 0) return null;
-    if (!Array.isArray(parsed.audioWeights) || !Array.isArray(parsed.lipWeights)) return null;
-    if (typeof parsed.durationMs !== 'number' || parsed.durationMs <= 0) return null;
-    return parsed as TasbihTemplateV1;
-  } catch {
-    return null;
-  }
 }
 
 export interface PermissionResult {

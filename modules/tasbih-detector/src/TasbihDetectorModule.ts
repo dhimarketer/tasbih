@@ -18,6 +18,7 @@ declare class TasbihDetectorNativeModule extends NativeModule<DetectorEventsMap>
   setMode(mode: DetectorMode): Promise<void>;
   setSensitivity(sensitivity: SensitivityPreset): Promise<void>;
   setDiagnosticsEnabled(enabled: boolean): Promise<void>;
+  notifyManualAdjust(delta: number): Promise<void>;
   startEnrollment(targetReps: number): Promise<void>;
   redoLastRep(): Promise<void>;
   cancelEnrollment(): Promise<void>;
@@ -38,6 +39,7 @@ function createStubModule(): TasbihDetectorNativeModule {
     setMode: async () => {},
     setSensitivity: async () => {},
     setDiagnosticsEnabled: async () => {},
+    notifyManualAdjust: async (_delta: number) => {},
     startEnrollment: async (_targetReps: number) => {},
     redoLastRep: async () => {},
     cancelEnrollment: async () => {},

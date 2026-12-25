@@ -11,6 +11,7 @@ class TasbihDetectorWebModule extends NativeModule<DetectorEventsMap> {
   async setMode(): Promise<void> {}
   async setSensitivity(): Promise<void> {}
   async setDiagnosticsEnabled(): Promise<void> {}
+  async notifyManualAdjust(): Promise<void> {}
   async startEnrollment(): Promise<void> {}
   async redoLastRep(): Promise<void> {}
   async cancelEnrollment(): Promise<void> {}

@@ -4,25 +4,23 @@ import expo.modules.tasbihdetector.audio.AudioFeatureFrame
 
 /**
  * Zero-calibration automatic phrase-pattern verifier for the uncalibrated
- * voice counter.
+ * voice counter (legacy facade over [AdaptivePatternLearner]).
  *
- * The first [referenceReps] utterances are accepted and used to build a
- * lightweight openWakeWord audio embedding template (DBA-averaged) plus an
- * automatic distance threshold. Every later utterance must match that phrase
- * pattern within the calibrated threshold and duration ratio; a different
- * phrase (e.g. Astaghfirullah while the learned phrase is SubhanAllah) is
- * rejected as `phrase_mismatch` instead of being counted.
- *
- * State is per-session; Pause/Start re-learns the phrase.
+ * The first consistent cluster of [referenceReps] utterances builds a DBA
+ * audio template; later utterances must match its duration ratio and DTW
+ * distance, with trusted matches refining the template over time.
  */
 class AutoPhraseMatcher(
   private val frameMs: Float = 80f,
-  private val referenceReps: Int = 3,
+  referenceReps: Int = 3,
 ) {
-  var isLearned: Boolean = false
-    private set
-  var threshold: Float = 0.30f
-    private set
+  private val learner = AdaptivePatternLearner(
+    audioFrameMs = frameMs,
+    referenceReps = referenceReps,
+  )
+
+  val isLearned: Boolean get() = learner.audioReady
+  val threshold: Float get() = learner.audioThreshold
   var lastDistance: Float = Float.NaN
     private set
   var lastReason: String? = null
@@ -30,14 +28,8 @@ class AutoPhraseMatcher(
   var templateFrames: Int = 0
     private set
 
-  private val refs = ArrayList<List<TemplateBuilder.TimedVector>>()
-  private var template: Array<FloatArray>? = null
-
   fun reset() {
-    refs.clear()
-    template = null
-    isLearned = false
-    threshold = 0.30f
+    learner.reset()
     lastDistance = Float.NaN
     lastReason = null
     templateFrames = 0
@@ -56,44 +48,18 @@ class AutoPhraseMatcher(
       lastDistance = Float.NaN
       return true
     }
-
-    val tpl = template
-    if (tpl == null) {
-      refs.add(
-        valid.map {
-          TemplateBuilder.TimedVector(
-            timestampNs = it.timestampNs,
-            vector = it.vector.copyOf(),
-          )
-        }
-      )
-      if (refs.size >= referenceReps) buildTemplate()
-      lastDistance = 0f
-      return true
+    val vectors = valid.map {
+      TemplateBuilder.TimedVector(it.timestampNs, it.vector.copyOf())
     }
-
-    val ratio = valid.size.toFloat() / templateFrames.coerceAtLeast(1)
-    if (ratio < 0.65f || ratio > 1.55f) {
-      lastDistance = Float.NaN
-      lastReason = "phrase_duration"
-      return false
+    val durationMs = if (vectors.size > 1 && vectors.last().timestampNs > vectors.first().timestampNs) {
+      (vectors.last().timestampNs - vectors.first().timestampNs) / 1_000_000f + frameMs
+    } else {
+      vectors.size * frameMs
     }
-
-    val distance = TemplateBuilder.normalizedDtwDistance(
-      tpl.toList(),
-      valid.map { it.vector },
-    )
-    lastDistance = distance
-    if (distance <= threshold) return true
-    lastReason = "phrase_mismatch"
-    return false
-  }
-
-  private fun buildTemplate() {
-    val built = TemplateBuilder.buildAudioReference(refs.toList(), frameMs) ?: return
-    template = built.template
-    templateFrames = built.template.size
-    threshold = built.thresholdBal
-    isLearned = true
+    val decision = learner.observeAudioCandidate(vectors, durationMs)
+    lastDistance = if (decision.distance.isFinite()) decision.distance else Float.NaN
+    lastReason = decision.reason
+    templateFrames = learner.audioTemplate.size
+    return decision.accepted
   }
 }

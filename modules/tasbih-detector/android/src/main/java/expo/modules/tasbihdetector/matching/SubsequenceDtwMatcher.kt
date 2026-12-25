@@ -14,14 +14,16 @@ import kotlin.math.sqrt
  * candidate is emitted.
  */
 class SubsequenceDtwMatcher(
-  private val template: Array<FloatArray>,
-  private val weights: FloatArray,
+  template: Array<FloatArray>,
+  weights: FloatArray,
   private val framePeriodMs: Float,
-  private val baseDurationMs: Float,
+  private var baseDurationMs: Float,
   private val lookaheadMs: Float = 160f,
   private val distanceFn: (FloatArray, FloatArray) -> Float,
   private val gate: ((startNs: Long, endNs: Long) -> GateResult)? = null,
 ) {
+  private var template: Array<FloatArray> = template
+  private var weights: FloatArray = weights.copyOf()
   data class GateResult(val passed: Boolean, val reason: String? = null)
 
   data class MatchCandidate(
@@ -85,6 +87,26 @@ class SubsequenceDtwMatcher(
 
   fun setThreshold(value: Float) {
     threshold = value
+  }
+
+  fun setBaseDurationMs(value: Float) {
+    if (value > 0f) baseDurationMs = value
+  }
+
+  /**
+   * Hot-update template rows/weights after an online DBA refinement. Template
+   * length and vector dimension must stay unchanged (true for EMA-DBA).
+   */
+  fun updateTemplate(newTemplate: Array<FloatArray>, newWeights: FloatArray): Boolean {
+    if (newTemplate.size != m || newWeights.size != m) return false
+    if (m == 0 || newTemplate[0].size != template[0].size) return false
+    for (i in 0 until m) {
+      newTemplate[i].copyInto(template[i])
+      weights[i] = newWeights[i]
+    }
+    // Keep the in-flight DP state so an ongoing phrase is not interrupted; the
+    // next frame's local costs use the refined template immediately.
+    return true
   }
 
   fun refreshDistanceForDiagnostics(vector: FloatArray): Float {
@@ -323,7 +345,32 @@ class SubsequenceDtwMatcher(
       return sqrt(sum / n).toFloat()
     }
 
+    // Focused 15-dim lip distance: 9 centered lip/speech channels + the 6
+    // delta channels, ignoring noisy mouth-width/jaw-drop/roll/stretch dims.
+    private val FOCUSED_LIP_DIMS = intArrayOf(
+      0, 1, 4, 8, 10, 11, 12, 16, 17,
+      18, 19, 20, 21, 22, 23,
+    )
+
     fun visualDistance(a: FloatArray, b: FloatArray): Float {
+      if (a.size >= 24 && b.size >= 24) {
+        var dot = 0.0
+        var na = 0.0
+        var nb = 0.0
+        var sq = 0.0
+        for (idx in FOCUSED_LIP_DIMS) {
+          val av = a[idx].toDouble()
+          val bv = b[idx].toDouble()
+          dot += av * bv
+          na += av * av
+          nb += bv * bv
+          sq += (av - bv) * (av - bv)
+        }
+        val denom = sqrt(na * nb)
+        val cosDist = if (denom < 1e-9) 1f else (1.0 - (dot / denom).coerceIn(-1.0, 1.0)).toFloat()
+        val ampDist = sqrt(sq / FOCUSED_LIP_DIMS.size).toFloat()
+        return 0.6f * cosDist + 0.4f * ampDist
+      }
       val cosDist = cosineDistance(a, b)
       val ampDist = l2DistanceNormalized(a, b)
       return 0.6f * cosDist + 0.4f * ampDist

@@ -16,8 +16,21 @@ import { colors, radius, spacing } from '@/constants/theme';
 import { parseTemplate } from '@/services/detectorBridge';
 import { useTasbihStore } from '@/store/useTasbihStore';
 import type { TasbihRow } from '@/db/repository';
+import type { TasbihTemplateV1 } from '../../../modules/tasbih-detector';
 
 type TargetPreset = '33' | '100' | 'none' | 'custom';
+
+/** Human-readable learned state from optional auto-learning metadata. */
+function learnedLabel(tpl: TasbihTemplateV1 | null): string {
+  if (!tpl) return 'Auto-learns';
+  const hasAudio = Array.isArray(tpl.audioTemplate) && tpl.audioTemplate.length > 0;
+  const hasLip = Array.isArray(tpl.lipTemplate) && tpl.lipTemplate.length > 0;
+  if (!hasAudio && !hasLip) return 'Auto-learns';
+  if (!tpl.autoLearned) return 'Custom Profile';
+  const kind = hasAudio && hasLip ? 'Voice + Lips' : hasAudio ? 'Voice' : 'Lips';
+  const reps = Math.max(tpl.sampleCountAudio ?? 0, tpl.sampleCountLip ?? 0);
+  return reps > 0 ? `${kind} · ${reps} reps` : kind;
+}
 
 function targetFromPreset(preset: TargetPreset, custom: string): number | null {
   if (preset === '33') return 33;
@@ -47,6 +60,7 @@ export default function TasbihsScreen() {
   const createCustomTasbih = useTasbihStore((s) => s.createCustomTasbih);
   const updateTasbihAction = useTasbihStore((s) => s.updateTasbihAction);
   const deleteTasbihAction = useTasbihStore((s) => s.deleteTasbihAction);
+  const resetTemplateForTasbih = useTasbihStore((s) => s.resetTemplateForTasbih);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
@@ -130,6 +144,27 @@ export default function TasbihsScreen() {
     ]);
   };
 
+  const confirmResetPattern = (t: TasbihRow) => {
+    if (running) {
+      Alert.alert('Session running', 'Pause the session before resetting a pattern.');
+      return;
+    }
+    Alert.alert(
+      'Reset learned pattern?',
+      `Clear the learned voice/lip pattern for "${t.name}"? It will re-learn from your next 3 repetitions.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Reset Pattern',
+          style: 'destructive',
+          onPress: () => {
+            void resetTemplateForTasbih(t.id);
+          },
+        },
+      ]
+    );
+  };
+
   const renderPresetPicker = (
     value: TargetPreset,
     onChange: (v: TargetPreset) => void,
@@ -177,7 +212,9 @@ export default function TasbihsScreen() {
 
       <ScrollView contentContainerStyle={styles.list}>
         {tasbihs.map((t) => {
-          const calibrated = parseTemplate(t.templateJson) != null;
+          const parsedTemplate = parseTemplate(t.templateJson);
+          const calibrated = parsedTemplate != null;
+          const patternLabel = learnedLabel(parsedTemplate);
           const count = todayTotals[t.id] ?? 0;
           const isActive = t.id === activeTasbihId;
           return (
@@ -201,7 +238,7 @@ export default function TasbihsScreen() {
                 </View>
                 <View style={[styles.calBadge, calibrated ? styles.calBadgeOk : styles.targetPill]}>
                   <Text style={[styles.calBadgeText, { color: calibrated ? colors.accent : colors.muted }]}>
-                    {calibrated ? 'Custom Profile' : 'Ready'}
+                    {patternLabel}
                   </Text>
                 </View>
                 {isActive ? (
@@ -223,6 +260,13 @@ export default function TasbihsScreen() {
                 <Pressable style={styles.actionBtn} onPress={() => openEdit(t)}>
                   <Text style={styles.actionText}>Target</Text>
                 </Pressable>
+                {calibrated ? (
+                  <Pressable
+                    style={[styles.actionBtn, styles.resetBtn]}
+                    onPress={() => confirmResetPattern(t)}>
+                    <Text style={styles.actionText}>Reset Pattern</Text>
+                  </Pressable>
+                ) : null}
                 <Pressable style={[styles.actionBtn, styles.deleteBtn]} onPress={() => confirmDelete(t)}>
                   <Text style={styles.deleteText}>Delete</Text>
                 </Pressable>
@@ -439,6 +483,9 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontSize: 12,
     fontWeight: '700',
+  },
+  resetBtn: {
+    borderColor: '#4A3512',
   },
   deleteBtn: {
     borderColor: '#4C1D1D',

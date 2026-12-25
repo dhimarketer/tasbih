@@ -21,6 +21,16 @@ export interface TasbihTemplateV1 {
   lipMeanMotion: number; // baseline speech lip RMS
   selfDistanceAudio: number;
   selfDistanceLip: number;
+  // Online-learning metadata (optional, backward compatible with older V1 JSON).
+  sampleCountAudio?: number;
+  sampleCountLip?: number;
+  audioDistMean?: number;
+  audioDistStd?: number;
+  lipDistMean?: number;
+  lipDistStd?: number;
+  autoLearned?: boolean;
+  audioDurationMs?: number;
+  lipDurationMs?: number;
 }
 
 export interface StartSessionOptions {
@@ -81,10 +91,19 @@ export interface DiagnosticEvent {
   lipMotionRms: number;
   lipActivity?: number;
   lipOnset?: number;
+  lipMode?: 'learn' | 'dtw';
+  audioMode?: 'learn' | 'dtw';
+  lipSamples?: number;
+  audioSamples?: number;
   headYawDeg: number;
   headPitchDeg: number;
   luma: number;
   lastVetoReason?: string;
+}
+
+export interface TemplateUpdatedEvent {
+  tasbihId: string;
+  template: TasbihTemplateV1;
 }
 
 export interface HardwareAdjustEvent {
@@ -98,4 +117,5 @@ export interface TasbihDetectorEvents {
   onEnrollmentProgress(event: EnrollmentProgressEvent): void;
   onDiagnostic(event: DiagnosticEvent): void;
   onHardwareAdjust(event: HardwareAdjustEvent): void;
+  onTemplateUpdated(event: TemplateUpdatedEvent): void;
 }

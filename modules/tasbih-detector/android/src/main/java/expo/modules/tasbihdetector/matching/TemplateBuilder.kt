@@ -19,6 +19,15 @@ object TemplateBuilder {
     val selfDistance: Float,
   )
 
+  data class AdaptiveReference(
+    val template: Array<FloatArray>,
+    val weights: FloatArray,
+    val thresholdBal: Float,
+    val meanDistance: Float,
+    val stdDistance: Float,
+    val selfDistance: Float,
+  )
+
   data class BuiltTemplate(
     val durationMs: Float,
     val audioFrameMs: Float,
@@ -137,10 +146,52 @@ object TemplateBuilder {
   }
 
   /**
-   * Full-sequence DTW average cosine distance normalized by alignment length
-   * (so comparing a phrase against a slightly faster/slower rendition is fair).
+   * Build a DBA-averaged template from a consistent seed cluster for online
+   * auto-learning. Audio embeddings use cosine distance; lip features use the
+   * focused visual distance. The threshold starts at clamp(mu + 2.2 sigma).
    */
-  fun normalizedDtwDistance(template: List<FloatArray>, rep: List<FloatArray>): Float {
+  fun buildAdaptiveReference(
+    reps: List<List<TimedVector>>,
+    normalizeL2: Boolean,
+    thresholdMin: Float,
+    thresholdMax: Float,
+  ): AdaptiveReference? {
+    val valid = reps.filter { it.isNotEmpty() }
+    if (valid.isEmpty()) return null
+    val vectors = valid.map { rep -> rep.map { it.vector } }
+    val template = dba(vectors, normalizeL2, iterations = if (vectors.size > 1) 2 else 1)
+    if (template.isEmpty()) return null
+    val weights = consistencyWeights(vectors, template, normalizeL2)
+    val distances = vectors.map { normalizedDtwDistance(template.toList(), it, normalizeL2) }
+    val mean = distances.sum() / distances.size
+    var variance = 0f
+    for (d in distances) {
+      val diff = d - mean
+      variance += diff * diff
+    }
+    val std = sqrt(variance / distances.size)
+    val threshold = (mean + 2.2f * std).coerceIn(thresholdMin, thresholdMax)
+    return AdaptiveReference(
+      template = template,
+      weights = weights,
+      thresholdBal = threshold,
+      meanDistance = mean,
+      stdDistance = std,
+      selfDistance = mean,
+    )
+  }
+
+  /**
+   * Full-sequence DTW average distance normalized by alignment length (so
+   * comparing a phrase against a slightly faster/slower rendition is fair).
+   * For audio [normalizeL2] = true uses cosine distance; for lip features
+   * false uses the focused visual distance.
+   */
+  fun normalizedDtwDistance(
+    template: List<FloatArray>,
+    rep: List<FloatArray>,
+    normalizeL2: Boolean = true,
+  ): Float {
     val m = template.size
     val k = rep.size
     if (m == 0 || k == 0) return 1f
@@ -148,11 +199,50 @@ object TemplateBuilder {
     dp[0][0] = 0.0
     for (i in 1..m) {
       for (j in 1..k) {
-        val d = cosDist(template[i - 1], rep[j - 1]).toDouble()
+        val d = localDist(template[i - 1], rep[j - 1], normalizeL2).toDouble()
         dp[i][j] = d + minOf(dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1])
       }
     }
     return (dp[m][k] / ((m + k) * 0.5)).toFloat()
+  }
+
+  /**
+   * Online EMA-DBA refinement: DTW-align [rep] to [template] and blend each
+   * template frame toward the mean of aligned exemplar frames. Template length
+   * stays fixed so streaming matchers can hot-update their rows in place.
+   */
+  fun blendTemplate(
+    template: Array<FloatArray>,
+    rep: List<FloatArray>,
+    beta: Float,
+    normalizeL2: Boolean,
+  ): Array<FloatArray> {
+    if (template.isEmpty() || rep.isEmpty()) {
+      return Array(template.size) { template[it].copyOf() }
+    }
+    val b = beta.coerceIn(0f, 1f)
+    val mapping = dtwAlign(template.toList(), rep, normalizeL2)
+    val dim = template[0].size
+    val sums = Array(template.size) { FloatArray(dim) }
+    val counts = IntArray(template.size)
+    for (j in rep.indices) {
+      val i = mapping[j].coerceIn(0, template.size - 1)
+      val v = rep[j]
+      val limit = minOf(dim, v.size)
+      for (d in 0 until limit) sums[i][d] += v[d]
+      counts[i]++
+    }
+    return Array(template.size) { i ->
+      val old = template[i]
+      if (counts[i] == 0) {
+        old.copyOf()
+      } else {
+        val mean = FloatArray(dim)
+        for (d in 0 until dim) mean[d] = sums[i][d] / counts[i]
+        val blended = FloatArray(dim) { d -> (1f - b) * old[d] + b * mean[d] }
+        if (normalizeL2) normalizeL2(blended) else blended
+      }
+    }
   }
 
   private fun median(values: List<Float>): Float {

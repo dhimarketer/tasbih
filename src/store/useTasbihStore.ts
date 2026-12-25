@@ -11,11 +11,13 @@ import type {
   FeedbackType,
   SensitivityPreset,
   TasbihTemplateV1,
+  TemplateUpdatedEvent,
 } from '../../modules/tasbih-detector';
 import { getDb } from '@/db/client';
 import {
   addDaysToDateKey,
   adjustDailyOnly,
+  clearTemplate,
   confirmFusedCount,
   createSession,
   createTasbih,
@@ -32,6 +34,7 @@ import {
   localDateKey,
   recordCount,
   resetDailyCount,
+  saveLearnedTemplate,
   saveTemplate,
   setSetting,
   updateTasbih,
@@ -140,6 +143,8 @@ interface TasbihState {
   updateTasbihAction: (id: string, patch: UpdateTasbihPatch) => Promise<void>;
   deleteTasbihAction: (id: string) => Promise<void>;
   saveTemplateForTasbih: (id: string, template: TasbihTemplateV1) => Promise<void>;
+  resetTemplateForTasbih: (id: string) => Promise<void>;
+  handleTemplateUpdated: (event: TemplateUpdatedEvent) => Promise<void>;
   startSession: () => Promise<boolean>;
   stopSession: () => Promise<void>;
   setMode: (mode: DetectorMode) => Promise<void>;
@@ -259,6 +264,9 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
           onHardwareAdjust: (event) => {
             if (get().running) void get().manualAdjust(event.delta);
           },
+          onTemplateUpdated: (event) => {
+            void get().handleTemplateUpdated(event);
+          },
         });
       }
 
@@ -347,6 +355,45 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
       set({ enrollment: { active: false, progress: null } });
     } catch (e) {
       set({ error: errorText(e) });
+    }
+  },
+
+  resetTemplateForTasbih: async (id) => {
+    if (get().running) return;
+    try {
+      const db = await getDb();
+      await clearTemplate(db as any, id);
+      await get().refreshTasbihs();
+    } catch (e) {
+      set({ error: errorText(e) });
+    }
+  },
+
+  handleTemplateUpdated: async (event) => {
+    const state = get();
+    if (state.verificationMode) return;
+    if (!event || !event.tasbihId || event.tasbihId === 'verification') return;
+    const template = event.template;
+    if (
+      !template ||
+      !Array.isArray(template.audioTemplate) ||
+      !Array.isArray(template.lipTemplate)
+    ) {
+      return;
+    }
+    if (template.audioTemplate.length === 0 && template.lipTemplate.length === 0) return;
+    try {
+      const db = await getDb();
+      const json = JSON.stringify(template);
+      await saveLearnedTemplate(db as any, event.tasbihId, json);
+      const now = Date.now();
+      set((s) => ({
+        tasbihs: s.tasbihs.map((t) =>
+          t.id === event.tasbihId ? { ...t, templateJson: json, updatedAt: now } : t
+        ),
+      }));
+    } catch {
+      // Auto-learning persistence failures are non-fatal; the session keeps going.
     }
   },
 
@@ -481,6 +528,11 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
           delta,
         });
         dailyCount = res.dailyCount;
+        if (delta < 0) {
+          // Feed manual corrections back to the native self-learning detector
+          // (ignored when the last automatic count is older than 5 s).
+          await TasbihDetector.notifyManualAdjust(delta).catch(() => {});
+        }
       } else {
         dailyCount = await adjustDailyOnly(db as any, tasbihId, delta, dateKey);
       }

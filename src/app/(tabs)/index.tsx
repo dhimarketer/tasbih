@@ -248,16 +248,32 @@ export default function CounterScreen() {
           </View>
         ) : (
           <View style={styles.runningHint}>
-            <Text style={styles.runningHintText}>
-              {effectiveMode === 'mic'
-                ? calibrated
-                  ? 'Voice counting active · recite aloud with a brief pause'
-                  : 'Voice counting · first 3 reps learn the phrase pattern'
-                : effectiveMode === 'lip'
-                  ? 'Silent lip counting active · move lips with a brief pause'
-                  : calibrated
-                    ? 'Hands-free counting active · speak or move lips'
-                    : 'Auto counting · first 3 voice reps learn the phrase pattern'}
+            <View style={styles.runningHintRow}>
+              <Text style={styles.runningHintText}>
+                {effectiveMode === 'mic'
+                  ? calibrated
+                    ? 'Voice counting active · learns and improves as you recite'
+                    : 'Voice counting · first 3 reps learn the pattern'
+                  : effectiveMode === 'lip'
+                    ? calibrated
+                      ? 'Silent lip counting active · learns and improves over use'
+                      : 'Silent lip counting · first 3 reps learn the pattern'
+                    : calibrated
+                      ? 'Hands-free counting active · voice + lips learn and improve'
+                      : 'Auto counting · first 3 reps learn voice + lips'}
+              </Text>
+              <Pressable
+                style={styles.undoBtn}
+                onPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                  void manualAdjust(-1);
+                }}
+                accessibilityLabel="Undo last count">
+                <Text style={styles.undoBtnText}>-1</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.runningHintSub}>
+              Wrong word counted? Tap -1 within 5s to tighten detection.
             </Text>
           </View>
         )}
@@ -473,10 +489,37 @@ const styles = StyleSheet.create({
   },
   runningHint: {
     alignItems: 'center',
+    gap: 4,
+  },
+  runningHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
   },
   runningHintText: {
     color: colors.muted,
     fontSize: 12,
+    flexShrink: 1,
+    textAlign: 'center',
+  },
+  runningHintSub: {
+    color: colors.faint,
+    fontSize: 10,
+    textAlign: 'center',
+  },
+  undoBtn: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  undoBtnText: {
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: '700',
   },
   dimOverlay: {
     position: 'absolute',

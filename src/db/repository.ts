@@ -199,6 +199,32 @@ export async function saveTemplate(
   );
 }
 
+/**
+ * Save an automatically learned/refined template without changing enrolled_at
+ * (keeps the distinction between optional guided calibration and auto-learning).
+ */
+export async function saveLearnedTemplate(
+  db: SqliteLike,
+  id: string,
+  templateJson: string
+): Promise<void> {
+  await db.runAsync(
+    'UPDATE tasbihs SET template_json = ?, updated_at = ? WHERE id = ?',
+    templateJson,
+    Date.now(),
+    id
+  );
+}
+
+/** Clear a learned/calibrated pattern so the tasbih starts learning fresh. */
+export async function clearTemplate(db: SqliteLike, id: string): Promise<void> {
+  await db.runAsync(
+    'UPDATE tasbihs SET template_json = NULL, enrolled_at = NULL, updated_at = ? WHERE id = ?',
+    Date.now(),
+    id
+  );
+}
+
 export async function deleteTasbih(db: SqliteLike, id: string): Promise<void> {
   await db.withTransactionAsync(async () => {
     await db.runAsync('DELETE FROM daily_counts WHERE tasbih_id = ?', id);

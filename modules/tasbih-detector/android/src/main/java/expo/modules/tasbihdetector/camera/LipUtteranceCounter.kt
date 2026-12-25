@@ -192,7 +192,12 @@ class LipUtteranceCounter(
     // Inside an active lip articulation segment.
     val elapsedMs = (ts - utteranceStartNs) / 1_000_000f
     val marCentered = if (frame.features.isNotEmpty()) abs(frame.features[0]) else 1f
-    val inValley = activity <= effOffset * 1.25f || marCentered <= 0.015f
+    // Closed lips alone are part of normal articulation (/m/, /b/, /f/); only
+    // treat a sustained bilabial closure as a pause after a real activity dip
+    // and after at least one complete phrase.
+    val closureDip = activity <= effOffset * 1.25f
+    val bilabialPause = elapsedMs >= 420f && activity < effOnset * 0.75f && marCentered <= 0.015f
+    val inValley = closureDip || bilabialPause
 
     if (!inValley || activity >= effOnset) {
       val restSince = restSinceNs
@@ -318,42 +323,44 @@ class LipUtteranceCounter(
 
   private fun paramsFor(sensitivity: String): Params = when (sensitivity) {
     "strict" -> Params(
-      onsetActivity = 0.036f,
-      onsetMargin = 0.017f,
-      offsetActivity = 0.017f,
-      offsetMargin = 0.008f,
-      peakMargin = 0.022f,
+      onsetActivity = 0.028f,
+      onsetMargin = 0.012f,
+      offsetActivity = 0.014f,
+      offsetMargin = 0.006f,
+      peakMargin = 0.016f,
       onsetHoldMs = 90f,
       offsetHoldMs = 190f,
       minDurationMs = 300f,
       maxDurationMs = 3000f,
-      minPeakMotion = 0.026f,
+      minPeakMotion = 0.020f,
       minVisualQuality = 0.30f,
     )
     "relaxed" -> Params(
-      onsetActivity = 0.018f,
-      onsetMargin = 0.008f,
-      offsetActivity = 0.008f,
-      offsetMargin = 0.004f,
-      peakMargin = 0.010f,
+      onsetActivity = 0.012f,
+      onsetMargin = 0.0055f,
+      offsetActivity = 0.007f,
+      offsetMargin = 0.0035f,
+      peakMargin = 0.008f,
       onsetHoldMs = 40f,
       offsetHoldMs = 120f,
       minDurationMs = 160f,
       maxDurationMs = 4000f,
-      minPeakMotion = 0.012f,
+      minPeakMotion = 0.008f,
       minVisualQuality = 0.12f,
     )
     else -> Params(
-      onsetActivity = 0.026f,
-      onsetMargin = 0.012f,
-      offsetActivity = 0.012f,
-      offsetMargin = 0.006f,
-      peakMargin = 0.016f,
+      // Cold-start burst detector (used only until 3 consistent reps lock the
+      // streaming DTW lip pattern).
+      onsetActivity = 0.018f,
+      onsetMargin = 0.008f,
+      offsetActivity = 0.010f,
+      offsetMargin = 0.005f,
+      peakMargin = 0.012f,
       onsetHoldMs = 60f,
       offsetHoldMs = 150f,
       minDurationMs = 220f,
       maxDurationMs = 3000f,
-      minPeakMotion = 0.018f,
+      minPeakMotion = 0.012f,
       minVisualQuality = 0.20f,
     )
   }
