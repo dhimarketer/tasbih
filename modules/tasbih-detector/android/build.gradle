@@ -1,0 +1,35 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.tasbihdetector'
+version = '0.1.0'
+
+android {
+  namespace "expo.modules.tasbihdetector"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+  testOptions {
+    unitTests {
+      returnDefaultValues = true
+    }
+  }
+}
+
+dependencies {
+  implementation "androidx.core:core-ktx:1.15.0"
+  implementation "androidx.camera:camera-core:1.4.2"
+  implementation "androidx.camera:camera-camera2:1.4.2"
+  implementation "androidx.camera:camera-lifecycle:1.4.2"
+  implementation "androidx.camera:camera-view:1.4.2"
+  implementation "com.google.mediapipe:tasks-vision:0.10.21"
+  implementation "com.microsoft.onnxruntime:onnxruntime-android:1.24.3"
+
+  testImplementation "junit:junit:4.13.2"
+}

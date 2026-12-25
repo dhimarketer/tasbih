@@ -1,0 +1,713 @@
+# Tasbih — Software Architecture & Implementation Specification
+
+> **Document Role**: Implementation-grade architectural blueprint intended to be executed directly by a coding agent. Every external library, open-source model, native interface, DSP formula, state machine, database schema, and verification gate is specified below so the coding agent does not have to guess.
+
+---
+
+## 1. Product Vision, Confirmed Scope & Non-Goals
+
+### 1.1 Vision
+A **100% offline, on-device Android mobile app** that counts repeated daily tasbih recitations hands-free while driving — whether recited **out loud**, **whispered**, or **silently by moving the lips** — without requiring the driver to look at or touch the phone.
+
+### 1.2 Confirmed Requirements
+- **Phrase profile**: Primarily short phrases (**1–2 seconds**, e.g. *SubhanAllah*, *Alhamdulillah*, *Allahu Akbar*, *Astaghfirullah*, *SubhanAllahi wa bihamdihi*), often recited back-to-back continuously with little or no pause.
+- **Profiles & tracking**: Multiple saved tasbih profiles, optional per-tasbih targets (`33`, `100`, or custom), persistent daily counts, streaks, and session logs in SQLite.
+- **Detection modes**: **Auto-Fusion** default (microphone + front camera active simultaneously; seamlessly counts audible OR silent recitations with **zero double-counting**), plus one-tap manual override (`Auto` / `Mic Only` / `Lips Only`).
+- **Headless camera & privacy**: Front camera focuses strictly on lip articulation using headless frame analysis (**no live video preview is rendered during counting**; preview exists *only* during enrollment and an optional 5-second alignment check). Raw video frames and raw audio are **never saved to disk** or transmitted off-device.
+- **Driving UX**: True AMOLED-black (`#000000`) screen, massive high-contrast tabular counter, small color-coded **lips-detected status dot**, and subtle chime or voice callout on milestones (`33`, `100`, target reached).
+- **Calibration**: Quick guided **4-repetition enrollment (~15 seconds)** recited aloud while facing the camera, capturing synchronized audio and lip templates in a single pass.
+- **Platform & build conventions**: Matches existing sibling mobile apps (`quranbyheart`, `taxilogs`, `fitapp`) — **Expo (~58) + React Native (0.88) + TypeScript (~6.0) + `expo-router` + `expo-sqlite`**, prebuilt `android/`, custom local **Kotlin Expo Native Module** (`modules/tasbih-detector`), and local `./build.sh` building sideloadable Android APKs into `dist/`.
+
+### 1.3 Explicit Non-Goals (Do Not Build)
+- No cloud APIs, user accounts, telemetry uploads, or remote inference.
+- No open-vocabulary speech-to-text / Arabic ASR transcription (we do personalized few-shot audio+visual template spotting for user-enrolled phrases, which works in *any* language and pronunciation).
+- No iOS native module in v1 (keep TypeScript/Expo UI clean and portable, with a web/iOS stub in `TasbihDetectorModule.ts` so `tsc` stays clean).
+- No continuous video preview rendered while driving.
+
+---
+
+## 2. Adopted Open-Source Technologies & Bill of Materials
+
+Instead of reinventing brittle computer-vision or audio-ML primitives from scratch, adopt these proven, lightweight, offline open-source components (**total bundled ML footprint ~7.6 MB**):
+
+| Component | Open-Source Project / Artifact | Version / Source | License | Role in Tasbih |
+|---|---|---|---|---|
+| **Face & Lip Landmarks + Blendshapes** | **Google MediaPipe Tasks Vision** (`com.google.mediapipe:tasks-vision`) + `face_landmarker.task` (~3.6 MB) | Maven Central (pin latest stable `0.10.x` or `1.x` resolved by Gradle) · Model: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task` · Ref: [`google-ai-edge/mediapipe-samples`](https://github.com/google-ai-edge/mediapipe-samples) | Apache-2.0 | Real-time 478 3D face landmarks + 52 pose-normalized ARKit facial blendshapes (`jawOpen`, `mouthPucker`, `mouthFunnel`, etc.) + 4×4 head-pose matrix. |
+| **Neural Voice Activity Detection (Car-Noise VAD)** | **Silero VAD v5** (`snakers4/silero-vad`) · `silero_vad.onnx` (~1.8 MB) | `https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx` | MIT | Sub-millisecond neural speech-vs-car-noise probability at 16 kHz. Drives `audioQuality`, enrollment rep segmentation, and noise gating. |
+| **Noise-Robust Neural Speech Embeddings** | **openWakeWord Shared Backbone** (`dscripka/openWakeWord`) · `melspectrogram.onnx` (~1.0 MB) + `embedding_model.onnx` (~1.2 MB) · Kotlin ref: [`Re-MENTIA/openwakeword-android-kt`](https://github.com/Re-MENTIA/openwakeword-android-kt) | `https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx` & `.../embedding_model.onnx` | Code: Apache-2.0 · Pre-trained weights: CC-BY-NC-SA 4.0 *(see licensing note below)* | Converts 16 kHz audio into 96-dim noise-invariant neural speech embeddings every 80 ms (12.5 Hz) trained on noisy real-world speech — vastly outperforms raw MFCCs across car engine/AC/room changes. |
+| **On-Device ML Runtime** | **ONNX Runtime Android** (`com.microsoft.onnxruntime:onnxruntime-android`) | Maven Central (`1.20+` / latest stable compatible with Android minSdk 26) | MIT | Runs `silero_vad.onnx`, `melspectrogram.onnx`, and `embedding_model.onnx` natively on CPU inside Kotlin with zero JS bridge overhead. |
+| **Headless Front Camera** | **AndroidX CameraX** (`camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) | Maven Central (`1.4.x`) | Apache-2.0 | Headless `ImageAnalysis` pipeline during driving (`Preview` unbound); `PreviewView` bound only inside `FramingPreviewView` during enrollment. |
+| **Lip Feature Engineering Reference** | [`emrecigil/lip-reading-recognition`](https://github.com/emrecigil/lip-reading-recognition) | GitHub reference pattern | Open-Source | Validated mouth-centroid + scale normalization over MediaPipe inner/outer lip landmarks for short-word silent speech spotting. |
+| **Optional Stage-0 Denoiser (Phase 5 fallback)** | Android `android.media.audiofx.NoiseSuppressor` (built-in) or [`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) `gtcrn_simple.onnx` | Built-in Android SDK / Apache-2.0 | Apache-2.0 | Optional pre-denoiser if highway field tests need additional stationary noise removal. |
+
+> **Architectural Licensing Guardrail**: Wrap the audio embedding extractor behind an `AudioFeatureExtractor` interface. Default implementation is `OpenWakeWordEmbeddingExtractor` (ideal for personal/sideloaded use — note its pre-trained weights are `CC-BY-NC-SA 4.0`). Also implement a small pure-Kotlin `MfccCmvnFeatureExtractor` (100% Apache/MIT, zero external weights) as an alternate backend selectable via config flag if commercial distribution is ever needed.
+
+---
+
+## 3. System Architecture & Concurrency Model
+
+All real-time camera processing, audio capture, ONNX inference, Subsequence-DTW matching, and audio-visual fusion execute **entirely inside Kotlin** (`modules/tasbih-detector`). React Native is strictly a lightweight control, persistence, and rendering layer.
+
+### 3.1 High-Level Dataflow
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                        React Native / Expo Router UI                         │
+│   Counter (AMOLED)  ·  Tasbihs  ·  Enroll Modal  ·  History  ·  Settings     │
+│   SQLite (expo-sqlite): tasbihs, templates, daily_counts, sessions, settings │
+└───────────────────────────────▲───────────────────────┬──────────────────────┘
+                                │ Throttled JS Events   │ Async Commands
+                                │ (onCount, onStatus,   │ (startSession,
+                                │  onEnrollProgress)    │  enroll, setMode)
+┌───────────────────────────────┴───────────────────────▼──────────────────────┐
+│                  modules/tasbih-detector (Android Kotlin)                    │
+│                                                                              │
+│  [Thread 1: CameraAnalysisExecutor]     [Thread 2: AudioCaptureThread]       │
+│  CameraX ImageAnalysis (480x360)        AudioRecord 16kHz Mono PCM           │
+│    (headless, adaptive 25/5 FPS)          (VOICE_RECOGNITION + optional NS)  │
+│           │                                       │                          │
+│           ▼                                       ▼                          │
+│  MediaPipe FaceLandmarker               [Thread 3: AudioDspExecutor]         │
+│    (LIVE_STREAM, 478 pts + 52 BS)       180Hz 2nd-Order Butterworth HPF      │
+│           │                                  ├──► Silero VAD v5 (512 smp)    │
+│           ▼                                  └──► melspectrogram.onnx (1280) │
+│  LipLandmarkExtractor (24-dim)                    → (x/10)+2, 76f/8f stride  │
+│  + LipArtifactFilter (pose/yawn/luma)             → embedding_model.onnx(96d)│
+│           │                                       │                          │
+│           ▼                                       ▼                          │
+│  [Thread 4: Single-Threaded Matching & Fusion Actor]                         │
+│    • Lip Subsequence-DTW (25 Hz, ~25–50 template frames)                     │
+│    • Audio Subsequence-DTW (12.5 Hz, ~12–25 template frames)                 │
+│    • EnrollmentRepSegmenter + DBA TemplateBuilder (during enrollment mode)   │
+│    • FusionEngine (monotonic clock, merge window, still-lips veto, cooldown) │
+│    • MilestoneAnnouncer (chime / TTS + automatic audio self-mute window)     │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.2 Threading & Memory Invariants (Mandatory)
+1. **Zero UI-thread DSP/ML**: Never run ONNX, MediaPipe, DTW, or PCM reads on `Dispatchers.Main`.
+2. **Single-threaded Fusion Actor**: All DTW state, ring buffers, and fusion timers live on one dedicated single-threaded `ExecutorService("tasbih-fusion")` — eliminates lock contention and race conditions between audio and camera callbacks.
+3. **Strict native resource cleanup**:
+   - Every CameraX `ImageProxy` **must** be closed in a `finally` block.
+   - Every `OnnxTensor` and `OrtSession.Result` **must** be closed immediately after extracting primitive `FloatArray` values (`use {}` blocks) to prevent native C++ heap leaks.
+4. **Throttled JS events**: Emit `onStatus` at most every `250 ms` (or immediately on state transitions); emit `onDiagnostic` only when diagnostics mode is explicitly enabled (`<= 10 Hz`).
+
+---
+
+## 4. Detailed Algorithm & Signal Processing Specifications
+
+### 4.1 Visual Lip-Sync Pipeline (`camera/`)
+
+#### A. Headless CameraX Capture (`HeadlessCameraController.kt`)
+- **Use cases during counting**: Bind **only** `ImageAnalysis` to the Activity's `LifecycleOwner` using `CameraSelector.DEFAULT_FRONT_CAMERA`. Do **not** bind `Preview`.
+- **Resolution & format**:
+  - `ResolutionSelector` preferring `480×360` (fallback `640×480`).
+  - `OUTPUT_IMAGE_FORMAT_RGBA_8888` (simplifies direct `Bitmap`/`MPImage` wrap for MediaPipe; keep `STRATEGY_KEEP_ONLY_LATEST`).
+  - Extract `rotationDegrees = imageProxy.imageInfo.rotationDegrees` and pass it via `ImageProcessingOptions.builder().setRotationDegrees(rotationDegrees).build()` so portrait and landscape dashboard mounts produce upright coordinates.
+- **Adaptive FPS & Thermal Protection**:
+  - Track `lastProcessedNs` using `SystemClock.elapsedRealtimeNanos()`. Drop frames arriving sooner than `minFrameIntervalNs`:
+    - Face locked & normal thermal: `40 ms` (`25 FPS`).
+    - No face detected for `> 3.0 s`: `200 ms` (`5 FPS`) until a face reappears, then immediately restore `40 ms`.
+    - `PowerManager.getCurrentThermalStatus() >= THERMAL_STATUS_SEVERE` (API 29+): `66 ms` (`15 FPS`) and emit `thermalThrottled = true` in status.
+    - `mode == MIC_ONLY`: unbind CameraX completely (`0 FPS`).
+- **Facial luminance estimation**: Sample mean luminance `Y = 0.299R + 0.587G + 0.114B` across a 16×16 grid inside the face bounding box (or center frame when face absent). If `luma < 28f / 255f`, flag `lowLight = true` and degrade visual quality $Q_v$.
+
+#### B. MediaPipe Face Landmarker Configuration (`LipLandmarkExtractor.kt`)
+- Model asset: `face_landmarker.task` bundled in `modules/tasbih-detector/android/src/main/assets/`.
+- Options:
+  - `runningMode = RunningMode.LIVE_STREAM`
+  - `numFaces = 1`
+  - `minFaceDetectionConfidence = 0.5f`
+  - `minFacePresenceConfidence = 0.5f`
+  - `minTrackingConfidence = 0.5f`
+  - `outputFaceBlendshapes = true`
+  - `outputFacialTransformationMatrixes = true`
+  - Prefer `Delegate.CPU` as default for deterministic low-heat stability on mid-range Android devices (with optional GPU delegate flag if benchmarked faster/cooler).
+
+#### C. Pose- & Distance-Invariant 24-Dim Lip Feature Vector
+Using verified MediaPipe 478-mesh indices:
+- **Reference anchors**:
+  - Left eye outer corner `L_EYE = 33`, Right eye outer corner `R_EYE = 263`
+  - Inter-ocular distance `IOD = hypot(R_EYE.x - L_EYE.x, R_EYE.y - L_EYE.y)` (guard `IOD >= 1e-4f`)
+  - Eye-line roll angle `theta = atan2(R_EYE.y - L_EYE.y, R_EYE.x - L_EYE.x)`
+  - Rotate all lip/anchor coordinates by `-theta` around mouth centroid `C = midpoint(78, 308)` and divide by `IOD`. This makes features invariant to mount distance, screen position, and head roll!
+- **Key lip indices**:
+  - Inner upper/lower center: `13`, `14`; inner left/right corners: `78`, `308`
+  - Inner left-mid pair: `82` (upper) / `87` (lower); inner right-mid pair: `312` (upper) / `317` (lower)
+  - Outer upper/lower center: `0`, `17`; outer corners: `61`, `291`
+  - Nose tip `1`, Chin bottom `152`
+- **Vector layout (24 floats/frame)**:
+  - **Dims 0–7 (Geometric normalized ratios)**:
+    - `0`: `MAR_inner = dist(13, 14) / IOD`
+    - `1`: `MAR_outer = dist(0, 17) / IOD`
+    - `2`: `MWR_inner = dist(78, 308) / IOD`
+    - `3`: `MWR_outer = dist(61, 291) / IOD`
+    - `4`: `LAR = MAR_inner / max(MWR_inner, 0.05f)`
+    - `5`: `MAR_left = dist(82, 87) / IOD`
+    - `6`: `MAR_right = dist(312, 317) / IOD`
+    - `7`: `jawDrop = dist(1, 152) / IOD`
+  - **Dims 8–17 (MediaPipe speech blendshapes, already `[0, 1]` pose-normalized)**:
+    - `8`: `jawOpen`
+    - `9`: `mouthClose`
+    - `10`: `mouthFunnel`
+    - `11`: `mouthPucker`
+    - `12`: `0.5 * (mouthPressLeft + mouthPressRight)`
+    - `13`: `0.5 * (mouthStretchLeft + mouthStretchRight)`
+    - `14`: `mouthRollUpper`
+    - `15`: `mouthRollLower`
+    - `16`: `0.5 * (mouthLowerDownLeft + mouthLowerDownRight)`
+    - `17`: `0.5 * (mouthUpperUpLeft + mouthUpperUpRight)`
+  - **Dims 18–23 (Velocity $\Delta$ of the 6 primary articulators over $\Delta t$)**:
+    - Finite differences `(v[t] - v[t-1])` for dims `0 (MAR_inner)`, `2 (MWR_inner)`, `8 (jawOpen)`, `10 (mouthFunnel)`, `11 (mouthPucker)`, `12 (mouthPress)`.
+- **Smoothing & Neutral Baseline**:
+  - Apply 3-frame smoothing `[0.25, 0.50, 0.25]` to dims `0..17` before computing $\Delta$ dims `18..23`.
+  - Maintain a slow exponential moving baseline `restingMean[0..17]` updated **only** during low-motion idle frames (`lipMotionRms < 0.015f`) with $\alpha = 0.02$. Subtract `restingMean` from dims `0..17` so a user whose natural resting mouth is slightly open or closed yields clean zero-centered articulation curves.
+
+#### D. Visual Quality $Q_v$ & Non-Speech Artifact Rejection (`LipArtifactFilter.kt`)
+- **Head pose**: Extract yaw & pitch from MediaPipe's 4×4 `facialTransformationMatrixes` (`yaw = atan2(-m[2], m[0])`, `pitch = asin(clamp(m[6], -1, 1))` — verify row/column-major layout in unit test!).
+  - If `|yaw| > 35°` or `|pitch| > 30°`, set `Q_v = 0f` and pause lip matching (do not flush valid partial history for brief <400ms mirror glances; reset DTW if away >600ms).
+- **Luma quality**: Smooth ramp `lumaScore = clamp((luma - 0.08f) / 0.14f, 0f, 1f)`.
+- **Combined visual quality**: `Q_v = facePresent * poseScore * lumaScore`.
+- **Lip motion energy**: `lipMotionRms` = RMS of $\Delta$ dims `18..23` over the last 320 ms (8 frames).
+- **Artifact vetoes** (reject candidate lip matches when any holds):
+  1. **Yawn veto**: `jawOpen > 0.55f` continuously for `>= 650 ms` while `MAR_inner` velocity has `< 2` sign changes during the segment.
+  2. **Smile/Laugh veto**: mean `0.5 * (mouthSmileLeft + mouthSmileRight) > 0.55f` across the candidate segment while `MAR_inner` variance is below minimum speech threshold.
+  3. **Flat-line veto**: segment `mean(lipMotionRms) < max(0.012f, 0.22f * templateMeanMotion)`.
+
+---
+
+### 4.2 Noise-Robust Audio Pipeline (`audio/`)
+
+#### A. PCM Capture (`AudioCaptureController.kt`)
+- `AudioRecord` config: `16000 Hz`, `CHANNEL_IN_MONO`, `ENCODING_PCM_16BIT`, `MediaRecorder.AudioSource.VOICE_RECOGNITION`.
+- Buffer size: `max(minBufferSize * 2, 4096)` bytes; read in `512`-sample (`32 ms`) blocks (`ShortArray(512)`).
+- Attach `android.media.audiofx.NoiseSuppressor.create(audioRecord.audioSessionId)` when `NoiseSuppressor.isAvailable()` (toggleable via settings in case an OEM suppressor over-aggressively clips whispers).
+- Timestamp each 512-sample chunk at end-of-read using `SystemClock.elapsedRealtimeNanos()`.
+
+#### B. 180 Hz High-Pass Pre-Filter (`SignalDsp.kt`)
+- 2nd-order Butterworth high-pass biquad at $f_c = 180\text{ Hz}, f_s = 16000\text{ Hz}$:
+  - Strips car engine rumble (40–160 Hz) and road-bump thumps while preserving speech formants.
+  - Precompute biquad coefficients once using standard bilinear transform ($K = \tan(\pi f_c / f_s)$, $Q = 1/\sqrt{2}$).
+
+#### C. Neural VAD — Silero VAD v5 (`SileroVadEngine.kt`)
+- Model: `silero_vad.onnx` (MIT license, 16 kHz).
+- Input conversion: `floatSample = filteredShort / 32768.0f` (normalized `[-1.0f, 1.0f]`).
+- Exact v5 streaming contract per `512`-sample chunk:
+  - Prepend `64` context samples from the end of the previous chunk → `input` tensor shape `[1, 576]` (`Float32`).
+  - `state` tensor shape `[2, 1, 128]` (`Float32`, initialized to zeros; updated from output `stateN` every step; reset on session start or >10s silence).
+  - `sr` tensor shape `[1]` (`Int64`, value `16000L` — auto-inspect model input metadata on load in case an export expects `Float32` vs `Int64`).
+  - Output: `speechProb = output[0][0] in [0f, 1f]`.
+- Compute `audioQuality` $Q_a \in [0, 1]$ from rolling 400 ms max/mean `speechProb` combined with clipped-mic check (if >5% samples saturate at ±32767, slightly penalize).
+
+#### D. Noise-Invariant Neural Speech Embeddings (`OpenWakeWordEmbeddingExtractor.kt`)
+- Models: `melspectrogram.onnx` + `embedding_model.onnx` running via `OrtEnvironment` / `OrtSession`.
+- **CRITICAL SCALING INVARIANT** (classic openWakeWord pitfall — must be verified by unit test!):
+  - Unlike Silero VAD (`[-1.0f, 1.0f]`), `openWakeWord`'s `melspectrogram.onnx` expects **raw int16-scale `Float32` samples in `[-32768f, 32767f]`** (`filteredShort.toFloat()`).
+  - Accumulate incoming 512-sample chunks into a FIFO ring; every time `1280` samples (`80 ms`) are available:
+    1. Run `melspectrogram.onnx` with shape `[1, 1280]` (`Float32`).
+    2. Apply exact required post-transform to every mel output bin:
+       $$\text{mel}_{\text{norm}} = \frac{\text{mel}_{\text{raw}}}{10.0} + 2.0$$
+    3. Append output mel frames (5 frames of 32 mel bins per 1280 samples; confirm exact output shape from model metadata on load, typically `[1, 1, 5, 32]`) into a rolling `melBuffer` (capacity 200 frames).
+    4. Whenever `>= 8` new mel frames have accumulated and `melBuffer.size >= 76`:
+       - Slice the newest `76 × 32` window into `[1, 76, 32, 1]` (`Float32`).
+       - Run `embedding_model.onnx` → extract `96`-float embedding vector.
+       - **L2-normalize** the 96-dim vector (`v / max(||v||_2, 1e-6f)`).
+       - Emit `AudioFeatureFrame(timestampNs, vector96, vadProb)` at **12.5 Hz (every 80 ms)**!
+- **Swappable Fallback (`MfccCmvnFeatureExtractor.kt`)**:
+  - Implements the same `AudioFeatureExtractor` interface using pure Kotlin: 25ms Hann window / 20ms hop → 512-pt Radix-2 FFT → adaptive minimum-statistics spectral subtraction → 26-band Mel (200–7000 Hz) → DCT → 13 MFCC + 13 $\Delta$ → 3s sliding-window CMVN → L2-normalized 26-dim vector.
+
+---
+
+### 4.3 Streaming Subsequence-DTW Matcher (`matching/SubsequenceDtw.kt`)
+
+Both Audio (12.5 Hz, 96-dim embeddings, $M_a \approx 12\text{–}25$ frames for a 1–2s phrase) and Visual (25 Hz, 24-dim lip features, $M_v \approx 25\text{–}50$ frames) share the **exact same generic `SubsequenceDtwMatcher` class**!
+
+#### Exact Mathematical Recurrence
+Given canonical template $T[0 \dots M-1]$ with per-frame weights $w[0 \dots M-1]$ (mean $1.0$), incoming feature frame $x_t$ at frame index $t$:
+
+- **Per-frame local distance $c(i, t)$**:
+  - For Audio (L2-normalized embeddings): Cosine distance $c(i, t) = 1.0 - \langle T[i], x_t \rangle \in [0, 2]$.
+  - For Visual (lip feature vectors): Weighted combined distance $c(i, t) = 0.6 \cdot (1 - \cos(T[i], x_t)) + 0.4 \cdot \frac{\|T[i] - x_t\|_2}{\sqrt{D}}$ (retains both direction *and* amplitude so tiny micro-twitches don't match full speech!).
+- **Incremental DP state** (only two arrays of length $M$ kept in memory — $O(M)$ memory, <0.15 ms/frame!):
+  - Track `cost[i]`, `len[i]` (warping steps), `startFrame[i]` (input frame index where optimal subsequence began), and `vRun[i]` / `hRun[i]` (consecutive vertical/horizontal steps to enforce realistic speaking speed!).
+  - **Free subsequence start** (allows zero-pause continuous back-to-back recitations):
+    - `currCost[0] = w[0] * c(0, t)`, `currLen[0] = 1`, `currStart[0] = t`.
+  - **Transitions for $i = 1 \dots M-1$** (symmetric Sakoe-Chiba / Itakura-like slope limit: forbid $> 2$ consecutive horizontal or $> 2$ consecutive vertical steps so 1 syllable can never stretch into an entire phrase):
+    - Diagonal `(i-1, t-1)` (preferred, step weight `1.0`)
+    - Horizontal `(i, t-1)` (slower speech, only if `hRun < 2`, step weight `1.05`)
+    - Vertical `(i-1, t)` (faster speech, only if `vRun < 2`, step weight `1.05`)
+    - Pick predecessor minimizing `(predCost + w[i] * stepWeight * c(i, t)) / (predLen + 1)`.
+  - **Normalized match score at frame $t$**:
+    $$D(t) = \frac{\text{currCost}[M - 1]}{\text{currLen}[M - 1]}$$
+    with matched input span `spanFrames = t - currStart[M - 1] + 1` and matched duration `spanMs = spanFrames * framePeriodMs`.
+
+#### Local-Minimum Peak Picker & Guards
+A candidate `MatchEvent(modality, startNs, endNs, distance, confidence, durationMs)` is emitted when ALL hold:
+1. **Duration bound**: `spanMs in [0.60 * L0_ms, 1.60 * L0_ms]`.
+2. **Threshold check**: `D(t) <= threshold`.
+3. **Local minimum confirmation**: Hold the best valley `(t_best, D_best)` until `lookaheadMs` (`160 ms`) elapses without a lower `D(t)` (prevents firing prematurely halfway through the last syllable!).
+4. **Modality activity gate**:
+   - Audio: mean Silero `vadProb` across `[startNs, endNs]` `>= 0.25f`.
+   - Visual: `LipArtifactFilter` passes (no yawn/smile/flat-line) and mean `Q_v >= 0.45f`.
+5. **Non-overlapping refractory guard**: `startNs >= lastEmittedEndNs - 150ms` AND `endNs - lastEmittedEndNs >= 0.55 * L0_ms`.
+6. **Confidence mapping**: `confidence = clamp(1.0f - (D_best / (threshold * 1.25f)), 0f, 1f)`.
+
+---
+
+### 4.4 Guided 4-Rep Enrollment & DBA Template Builder (`matching/TemplateBuilder.kt`)
+
+1. **Capture**: During enrollment, BOTH `AudioCaptureController` and `HeadlessCameraController` (plus `FramingPreviewView`) run simultaneously on the shared monotonic clock.
+2. **Automatic Rep Segmentation**:
+   - Prompt user: *"Recite your tasbih aloud 4 times at a natural pace, pausing briefly (~0.5s) between each."*
+   - Segment each repetition using Silero VAD hysteresis:
+     - Rep starts when `vadProb >= 0.55f` for `>= 96 ms` (prepend `160 ms` lead-in for initial plosives/lip-prep!).
+     - Rep ends when `vadProb < 0.30f` for `>= 320 ms` (append `120 ms` tail for final lip closure!).
+     - Reject segments `< 350 ms` (cough/click) or `> 6000 ms` (ask user to pause slightly between reps).
+   - Slice BOTH the audio embedding sequence `A_k` and the exact timestamp-aligned lip feature sequence `V_k` for each rep $k \in \{1..4\}$.
+   - Emit `onEnrollmentProgress(repsCaptured = k, targetReps = 4, lastDurationMs)` after each rep; support `redoLastRep()` if the user sneezed/stumbled.
+3. **Canonical Template Construction via DTW Barycenter Averaging (DBA)**:
+   - Choose the rep with median length as initial barycenter $T^{(0)}$ (length $M$).
+   - Run **3 iterations of DBA**: DTW-align every rep $k \in \{1..4\}$ to $T^{(r)}$, average all aligned vectors at each template index $i$, re-normalize (L2 for audio embeddings).
+   - Compute per-frame consistency weight $w[i] = \text{clamp}(1 / (0.15 + \text{std}_k(i)), 0.5, 2.0)$ normalized to mean `1.0` (automatically prioritizes the most repeatable syllables/lip movements!).
+   - Compute median duration $L_0$, mean lip motion energy `templateMeanMotion`, and **intra-enrollment self-distance** $d_{\text{self}} = \text{mean}_{k=1..4}\text{DTW}(R_k, T)$.
+4. **Auto-Calibrated Personal Thresholds**:
+   - Base balanced thresholds:
+     - $\theta_{a,\text{bal}} = \text{clamp}(d_{\text{self},a} \times 1.65, \; 0.18, \; 0.52)$
+     - $\theta_{v,\text{bal}} = \text{clamp}(d_{\text{self},v} \times 1.65, \; 0.14, \; 0.45)$
+   - Sensitivity multipliers applied at runtime without re-enrolling:
+     - `STRICT`: `0.82×` · `BALANCED`: `1.00×` · `RELAXED`: `1.18×`
+5. **Template Size**: ~20 × 96 floats (audio) + ~40 × 24 floats (lip) = ~2,900 floats ≈ **12–20 KB** serialized JSON/base64 in SQLite. Raw audio & video frames are discarded immediately on completion.
+
+---
+
+### 4.5 Audio-Visual Fusion State Machine (`matching/FusionEngine.kt`)
+
+| Case | Condition | Action | Count Delta | Emitted `source` |
+|---|---|---|---|---|
+| **1. Self-Chime Mute** | `nowNs <= audioMutedUntilNs` & modality is `AUDIO` | Drop audio match (lip matcher remains active!) | `0` | — |
+| **2. Cross-Modal Merge (Deduplication)** | New match from modality $B$ overlaps existing counted event from modality $A$ within `[A.start - 150ms, A.end + max(350ms, 0.45 * L0)]` | Absorb & upgrade existing event metadata (do NOT double-count!) | `0` | *(upgrade to `audio+lip`)* |
+| **3. Still-Lips Anti-Radio Veto** | `mode == AUTO` AND modality is `AUDIO` AND `Q_v >= 0.70f` across the audio span AND `maxLipMotionRms < max(0.010f, 0.18f * templateMeanMotion)` | **VETO** (driver's lips clearly did not move — likely car radio or passenger!) | `0` | *(diagnostic log: `veto_still_lips`)* |
+| **4. Refractory Guard** | `match.endNs - lastCountEndNs < 0.55 * L0_ms` | Ignore duplicate tail trigger | `0` | — |
+| **5. Valid Audible Count** | Modality is `AUDIO`, passes gates 1–4 (`mode in {AUTO, MIC_ONLY}`) | Increment counter, open merge window for `LIP` | `+1` | `"audio"` |
+| **6. Valid Silent Lip Count** | Modality is `LIP`, passes gates 2 & 4 (`mode in {AUTO, LIP_ONLY}`) | Increment counter, open merge window for `AUDIO` | `+1` | `"lip"` |
+
+> **Latency & UX Note**: Emit `+1` immediately when the first modality confirms (~160 ms after phrase ends) rather than waiting for the slower modality; if the second modality confirms within the merge window, emit an optional lightweight `onCountConfirmed(countId, source = "audio+lip")` update without incrementing the counter.
+
+---
+
+### 4.6 Milestone Audio & TTS Engine (`feedback/MilestoneAnnouncer.kt`)
+- Supports 4 user settings: `chime`, `voice` (Android `TextToSpeech` announcing `"33"`, `"66"`, `"100, target complete"`), `haptic`, or `silent`.
+- Default milestone triggers: every `33`, every `100`, and when `count == targetCount` (configurable per tasbih/globally).
+- **Car-Bluetooth-safe audio focus**: Request `AudioFocusRequest` with `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` and `USAGE_ASSISTANCE_SONIFICATION` (chime) / `USAGE_ASSISTANT` (TTS), abandoning focus immediately on completion so navigation or podcasts duck smoothly and resume.
+- **Self-count prevention**: Before playing sound, call `fusionEngine.muteAudioFor(durationMs + 350L)` so the microphone never mistakes the app's chime or TTS for a recitation!
+
+---
+
+## 5. Native ↔ JavaScript Bridge Contract
+
+File: `modules/tasbih-detector/src/TasbihDetector.types.ts`
+
+```ts
+export type DetectorMode = 'auto' | 'mic' | 'lip';
+export type SensitivityPreset = 'strict' | 'balanced' | 'relaxed';
+export type CountSource = 'audio' | 'lip' | 'audio+lip';
+export type LipsLockState = 'locked' | 'angled' | 'low_light' | 'no_face' | 'disabled';
+export type FeedbackType = 'chime' | 'voice' | 'haptic' | 'silent';
+
+export interface TasbihTemplateV1 {
+  version: 1;
+  extractorId: 'oww_v1' | 'mfcc_cmvn_v1';
+  durationMs: number;            // L0 median phrase duration
+  audioFrameMs: number;          // 80 for oww_v1
+  lipFrameMs: number;            // 40 (25 FPS)
+  audioDim: number;              // 96 for oww_v1
+  lipDim: number;                // 24
+  audioTemplate: number[][];     // [M_a][audioDim]
+  audioWeights: number[];        // [M_a]
+  audioThresholdBal: number;     // calibrated balanced threshold
+  lipTemplate: number[][];       // [M_v][lipDim]
+  lipWeights: number[];          // [M_v]
+  lipThresholdBal: number;       // calibrated balanced threshold
+  lipMeanMotion: number;         // baseline speech lip RMS
+  selfDistanceAudio: number;
+  selfDistanceLip: number;
+}
+
+export interface StartSessionOptions {
+  tasbihId: string;
+  template: TasbihTemplateV1;
+  mode: DetectorMode;
+  sensitivity: SensitivityPreset;
+  useHardwareNoiseSuppressor: boolean;
+  diagnosticsEnabled: boolean;
+}
+
+export interface CountEvent {
+  eventId: string;
+  tasbihId: string;
+  timestampMs: number;
+  source: CountSource;
+  confidence: number;            // 0..1
+  durationMs: number;
+}
+
+export interface CountConfirmedEvent {
+  eventId: string;
+  source: 'audio+lip';
+  confidence: number;
+}
+
+export interface DetectorStatusEvent {
+  running: boolean;
+  mode: DetectorMode;
+  lipsState: LipsLockState;
+  audioQuality: number;          // 0..1
+  visualQuality: number;         // 0..1
+  cameraFps: number;
+  thermalThrottled: boolean;
+  lowLight: boolean;
+}
+
+export interface EnrollmentProgressEvent {
+  state: 'aligning' | 'recording' | 'building' | 'completed' | 'error';
+  lipsReady: boolean;
+  repsCaptured: number;
+  targetReps: number;
+  lastRepDurationMs?: number;
+  liveVadProb: number;
+  liveLipMotion: number;
+  template?: TasbihTemplateV1;
+  errorMessage?: string;
+}
+
+export interface DiagnosticEvent {
+  timestampMs: number;
+  vadProb: number;
+  audioDtwDist: number;
+  audioThreshold: number;
+  lipDtwDist: number;
+  lipThreshold: number;
+  lipMotionRms: number;
+  headYawDeg: number;
+  headPitchDeg: number;
+  luma: number;
+  lastVetoReason?: string;
+}
+```
+
+### Native Module Methods (`TasbihDetectorModule`)
+- `startSession(options: StartSessionOptions): Promise<void>`
+- `stopSession(): Promise<void>`
+- `setMode(mode: DetectorMode): Promise<void>`
+- `setSensitivity(sensitivity: SensitivityPreset): Promise<void>`
+- `setDiagnosticsEnabled(enabled: boolean): Promise<void>`
+- `startEnrollment(targetReps: number): Promise<void>` (default `4`)
+- `redoLastRep(): Promise<void>`
+- `cancelEnrollment(): Promise<void>`
+- `announceMilestone(type: FeedbackType, text?: string): Promise<void>` (automatically triggers `fusionEngine.muteAudioFor(...)`)
+- `setVolumeButtonIntercept(enabled: boolean): Promise<void>` (emits `onHardwareAdjust({ delta: +1 | -1 })` when enabled during active sessions)
+- Native View Export: `TasbihFramingPreviewView` (used **only** inside `enroll/[id].tsx` and the optional 5-second `FramingCheckModal.tsx`).
+
+---
+
+## 6. Database Schema (`src/db/schema.ts`, `expo-sqlite`)
+
+```sql
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasbihs (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  arabic_label TEXT,
+  target_count INTEGER,                     -- NULL = open counter; e.g. 33, 100
+  sensitivity TEXT NOT NULL DEFAULT 'balanced',
+  template_json TEXT,                       -- NULL until calibrated
+  enrolled_at INTEGER,                      -- epoch ms
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_counts (
+  date_key TEXT NOT NULL,                   -- local YYYY-MM-DD
+  tasbih_id TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (date_key, tasbih_id),
+  FOREIGN KEY (tasbih_id) REFERENCES tasbihs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY NOT NULL,
+  tasbih_id TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  total_count INTEGER NOT NULL DEFAULT 0,
+  audio_count INTEGER NOT NULL DEFAULT 0,
+  lip_count INTEGER NOT NULL DEFAULT 0,
+  fused_count INTEGER NOT NULL DEFAULT 0,
+  manual_adjust INTEGER NOT NULL DEFAULT 0,
+  mode TEXT NOT NULL DEFAULT 'auto',
+  FOREIGN KEY (tasbih_id) REFERENCES tasbihs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_daily_counts_date ON daily_counts(date_key DESC);
+```
+
+### Pre-Seeded Starter Tasbihs (Inserted on First Launch, Uncalibrated)
+1. **SubhanAllah** (`سُبْحَانَ اللَّهِ`, default target `33`)
+2. **Alhamdulillah** (`الْحَمْدُ لِلَّهِ`, default target `33`)
+3. **Allahu Akbar** (`اللَّهُ أَكْبَرُ`, default target `33`)
+4. **Astaghfirullah** (`أَسْتَغْفِرُ اللَّهَ`, default target `100`)
+5. **SubhanAllahi wa bihamdihi** (`سُبْحَانَ اللَّهِ وَبِحَمْدِهِ`, default target `100`)
+
+### Persistence Durability Rule
+Every `+1` count (or `-1` undo) executes an **immediate SQLite transaction** updating `daily_counts` (atomic `INSERT ... ON CONFLICT DO UPDATE`) and `sessions` so an OS kill or battery drain mid-drive loses zero counts.
+
+---
+
+## 7. UI/UX & Driving Safety Specification
+
+### 7.1 Design Tokens (AMOLED Dark-First)
+- Background: `#000000` (true black to eliminate nighttime windshield glare and save OLED battery).
+- Elevated cards: `#0D110F` with hairline border `#1E2923`.
+- Primary counter text: `#F4FBF7` (`fontVariant: ['tabular-nums']`, `144–172px`, bold).
+- Accent emerald: `#10B981` (lips locked, progress arc, active state).
+- Amber warning: `#F59E0B` (low light / head angled — audio still active).
+- Muted slate: `#64748B` (face absent / mic-only mode).
+
+### 7.2 Screens & Key Behaviors
+1. **Counter Tab (`src/app/(tabs)/index.tsx`)**
+   - Top bar: Active tasbih selector pill (disabled/locked behind confirmation while actively running so bumps don't switch tasbihs) + tiny `Align` icon (opens 5s `FramingCheckModal` when parked).
+   - Center hero: Huge tabular count inside a minimal thin SVG progress ring (when target is set) + subtitle `Today: 132 · Target: 100`.
+   - Fleeting source pulse: Small icon (`🎤` / `👄` / `🎤+👄`) fades in for `600 ms` on each count, then disappears.
+   - Status row (zero video preview!):
+     - **Lips Status Dot** (`10px` circle + 1-word label: `Lips Ready` / `Dim Light` / `Turned` / `No Face` / `Mic Only`).
+     - **Mode pill**: Cycles `Auto` → `Mic` → `Lips`.
+   - Bottom controls: Giant full-width **Start / Pause** button (`64px` height, haptic feedback) + small `-1` / `Reset` buttons shown cleanly when paused (or `-1` via Volume Down while driving if enabled).
+   - Keep screen awake (`useKeepAwake()` from `expo-keep-awake`) while running; optional auto-dim after 30s (renders an extra dark overlay keeping the counter readable at ~30% luminance; tap anywhere to brighten).
+   - Optional **Night-Assist Glow** toggle: thin soft-white `12px` low-glare top bezel glow (~12% opacity) *only* when user enables it and `lowLight` triggers.
+
+2. **Tasbihs Tab (`src/app/(tabs)/tasbihs.tsx`)**
+   - Lists saved tasbihs with Arabic label, today's total, target pill, calibrated/uncalibrated badge, and one-tap **Calibrate** or **Select**.
+   - `+ Custom Tasbih` modal (Name, optional Arabic text, Target preset `33` / `100` / `None` / Custom).
+   - Context actions: Re-calibrate, Edit Target, Delete.
+
+3. **Guided Enrollment Screen (`src/app/enroll/[id].tsx`)**
+   - Step 1 (**Align**, 2s): Mounts `TasbihFramingPreviewView` inside a centered oval with live `"Lips Ready ✓"` badge.
+   - Step 2 (**Record 4 Reps**, ~12s): Shows 4 large progress circles (`1 / 4 → 4 / 4`), real-time mic+lip activity bar, and a `Redo Last` button. Automatically transitions when rep 4 finishes.
+   - Step 3 (**Quick Verification**, optional/skippable): Runs the newly built template live — *"Say it once out loud, then once silently with your lips!"* — with live `Strict` / `Balanced` / `Relaxed` segmented control and `Save & Drive` button.
+
+4. **History Tab (`src/app/(tabs)/history.tsx`)**
+   - Today's aggregate count + active streak days + 7-day bar chart (`react-native-svg`).
+   - Per-tasbih daily breakdown & chronological session list (timestamp, tasbih name, count, duration, audible vs silent ratio).
+
+5. **Settings Tab (`src/app/(tabs)/settings.tsx`)**
+   - Default mode (`Auto` / `Mic` / `Lips`), global default sensitivity (`Strict` / `Balanced` / `Relaxed`).
+   - Milestone interval (`Every 33`, `Every 100`, `Target Only`, `Off`) & Feedback style (`Chime`, `Voice/TTS`, `Haptic`, `Silent`) + `Test Sound` button.
+   - Driving ergonomics: Auto-dim screen after 30s, Volume-Down `-1` / Volume-Up `+1` while active, Night-Assist subtle glow, Hardware Noise Suppressor toggle.
+   - **Developer / Car-Tuning Diagnostics**: Toggle `Diagnostic HUD` overlay on Counter screen (shows live `vadProb`, `audioDtwDist/thresh`, `lipDtwDist/thresh`, `lipMotionRms`, `yaw/pitch`, `luma`, and `lastVetoReason`).
+
+---
+
+## 8. Complete Repository Layout
+
+```
+tasbih/
+├── AGENTS.md
+├── PLAN.md
+├── app.json
+├── app.config.js
+├── package.json
+├── tsconfig.json
+├── build.sh
+├── scripts/
+│   └── fetch-models.sh                        # Downloads + SHA256-verifies 3 offline models
+├── assets/
+│   ├── images/                                # icon.png, adaptive icons, splash-icon.png
+│   └── audio/
+│       └── milestone_chime.wav                # Gentle short (~300ms) chime bundled into raw/
+├── android/                                   # Prebuilt Android project (managed via build.sh)
+├── modules/
+│   └── tasbih-detector/
+│       ├── expo-module.config.json
+│       ├── index.ts
+│       ├── src/
+│       │   ├── TasbihDetector.types.ts
+│       │   ├── TasbihDetectorModule.ts
+│       │   ├── TasbihDetectorModule.web.ts
+│       │   └── TasbihFramingPreviewView.tsx
+│       └── android/
+│           ├── build.gradle                   # CameraX, MediaPipe Tasks Vision, ONNX Runtime, JUnit
+│           └── src/
+│               ├── main/
+│               │   ├── AndroidManifest.xml
+│               │   ├── assets/                # Gitignored large binaries fetched by fetch-models.sh
+│               │   │   ├── face_landmarker.task
+│               │   │   ├── silero_vad.onnx
+│               │   │   ├── melspectrogram.onnx
+│               │   │   └── embedding_model.onnx
+│               │   └── java/expo/modules/tasbihdetector/
+│               │       ├── TasbihDetectorModule.kt
+│               │       ├── FramingPreviewView.kt
+│               │       ├── VolumeKeyDispatcher.kt
+│               │       ├── camera/
+│               │       │   ├── HeadlessCameraController.kt
+│               │       │   ├── LipLandmarkExtractor.kt
+│               │       │   └── LipArtifactFilter.kt
+│               │       ├── audio/
+│               │       │   ├── AudioCaptureController.kt
+│               │       │   ├── BiquadHighPassFilter.kt
+│               │       │   ├── SileroVadEngine.kt
+│               │       │   ├── AudioFeatureExtractor.kt
+│               │       │   ├── OpenWakeWordEmbeddingExtractor.kt
+│               │       │   └── MfccCmvnFeatureExtractor.kt
+│               │       ├── matching/
+│               │       │   ├── SubsequenceDtwMatcher.kt
+│               │       │   ├── TemplateBuilder.kt
+│               │       │   ├── TemplateSerializer.kt
+│               │       │   └── FusionEngine.kt
+│               │       └── feedback/
+│               │           └── MilestoneAnnouncer.kt
+│               └── test/java/expo/modules/tasbihdetector/
+│                   ├── BiquadHighPassFilterTest.kt
+│                   ├── LipLandmarkExtractorTest.kt
+│                   ├── LipArtifactFilterTest.kt
+│                   ├── SubsequenceDtwMatcherTest.kt
+│                   ├── TemplateBuilderTest.kt
+│                   └── FusionEngineTest.kt
+├── src/
+│   ├── app/
+│   │   ├── _layout.tsx
+│   │   ├── (tabs)/
+│   │   │   ├── _layout.tsx
+│   │   │   ├── index.tsx
+│   │   │   ├── tasbihs.tsx
+│   │   │   ├── history.tsx
+│   │   │   └── settings.tsx
+│   │   └── enroll/[id].tsx
+│   ├── db/
+│   │   ├── schema.ts
+│   │   ├── client.ts
+│   │   └── repository.ts
+│   ├── store/
+│   │   └── useTasbihStore.ts
+│   ├── services/
+│   │   ├── detectorBridge.ts
+│   │   └── milestones.ts
+│   └── components/
+│       ├── CounterDisplay.tsx
+│       ├── StatusIndicator.tsx
+│       ├── DiagnosticOverlay.tsx
+│       └── FramingCheckModal.tsx
+└── tests/
+    ├── repository.test.ts
+    └── milestones.test.ts
+```
+
+---
+
+## 9. Build, Model Provisioning & Conventions (`AGENTS.md`, `build.sh`, `scripts/fetch-models.sh`)
+
+Follow the exact conventions established in `taxilogs` and `quranbyheart`:
+1. **`scripts/fetch-models.sh`**:
+   - Idempotently downloads `face_landmarker.task`, `silero_vad.onnx`, `melspectrogram.onnx`, and `embedding_model.onnx` into `modules/tasbih-detector/android/src/main/assets/` if missing, records/verifies SHA-256 checksums, and exits non-zero if any file is missing or truncated.
+   - Called automatically at the start of `./build.sh`.
+2. **`build.sh`**:
+   - Modes: default incremental release APK (`dist/tasbih-<version>-release.apk`), `--fast` / `--replace`, `--debug`, `--clean`, `--clean-only`, `--keep-old`, `--install` (`adb install -r`).
+   - Signs sideloadable release APKs with a persistent debug keystore backed up in `~/.config/tasbih/debug.keystore` so subsequent builds install cleanly as upgrades over previous APKs without uninstalling user SQLite data.
+   - Ensures `android/app/build.gradle` sets `androidResources { noCompress += ["task", "onnx"] }` so MediaPipe and ONNX Runtime can memory-map bundled model assets without decompression overhead!
+3. **`AGENTS.md`**:
+   - Document: always use `./build.sh` (not raw Gradle) for APK builds; bump version in `package.json`, `app.json`, and `android/app/build.gradle` before new release builds (or pass `--fast`); run `npm run typecheck`, `npm test`, and Kotlin JVM tests before claiming completion.
+4. **Permissions (`app.json` + `app.config.js`)**:
+   - Required permissions: `android.permission.CAMERA`, `android.permission.RECORD_AUDIO`, `android.permission.VIBRATE`.
+   - Block unnecessary inherited permissions (`SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`) via `app.config.js` just like `taxilogs`.
+
+---
+
+## 10. Phased Implementation Plan & Exit Gates (For the Coding Agent)
+
+Execute phases strictly in order. Do not advance to the next phase until every exit gate for the current phase passes.
+
+### Phase 1 — Project Scaffold, Model Asset Pipeline & Build System
+- **Deliverables**:
+  - Initialize Expo (~58) + RN (0.88) + TypeScript (~6.0) + `expo-router` + `expo-sqlite` + `expo-keep-awake` + `expo-haptics` + `react-native-svg` + `zustand` (matching sibling `taxilogs`/`fitapp` dependency pins).
+  - Create `app.json`, `app.config.js`, `AGENTS.md`, `scripts/fetch-models.sh`, and `build.sh`.
+  - Run `scripts/fetch-models.sh` and verify all 4 offline models download cleanly and are readable.
+  - Scaffold `modules/tasbih-detector` (Expo module config, Kotlin stub, TS types from §5) and run `expo prebuild --platform android` once to generate `android/`.
+  - Configure `noCompress += ["task", "onnx"]` in `android/app/build.gradle` and add CameraX, MediaPipe Tasks Vision, and ONNX Runtime Android dependencies in `modules/tasbih-detector/android/build.gradle`.
+- **Exit Gate**:
+  - `npm run typecheck` passes with 0 errors.
+  - `./build.sh --debug` succeeds and outputs `dist/tasbih-0.1.0-debug.apk`.
+
+### Phase 2 — Pure Kotlin DSP, Lip Geometry, Subsequence-DTW & Fusion Engine (TDD)
+- **Deliverables**:
+  - Implement `BiquadHighPassFilter.kt`, `LipLandmarkExtractor.kt`, `LipArtifactFilter.kt`, `SubsequenceDtwMatcher.kt`, `TemplateBuilder.kt`, `TemplateSerializer.kt`, `FusionEngine.kt`, and `MfccCmvnFeatureExtractor.kt`.
+  - Write unit tests in `modules/tasbih-detector/android/src/test/`:
+    - `BiquadHighPassFilterTest`: 80 Hz sine attenuated `> 12 dB`, 1000 Hz sine preserved `within 1 dB`.
+    - `LipLandmarkExtractorTest`: rotating landmarks by ±20° and scaling by 0.5×–2.0× produces identical geometric ratios within `1e-3`.
+    - `LipArtifactFilterTest`: sustained open mouth (yawn) and wide static smile are rejected; oscillating speech passes.
+    - `SubsequenceDtwMatcherTest`: detects 5 back-to-back zero-pause repetitions at `0.8×`, `1.0×`, and `1.3×` speeds with 0 false positives on random noise vectors.
+    - `TemplateBuilderTest`: 4 slightly time-warped synthetic reps produce accurate DBA template, valid `L0`, and sane self-calibrated thresholds.
+    - `FusionEngineTest`:
+      - Simultaneous audio + lip within ±250 ms emits **exactly 1 count** (upgraded to `audio+lip`).
+      - Audio firing while `Q_v = 0.9` and `lipMotionRms = 0.002` is **vetoed** (`veto_still_lips`) in `AUTO` mode, but **accepted** in `MIC_ONLY` mode.
+      - Audio firing during `muteAudioFor(1500)` is dropped while lip firing still counts.
+      - Two triggers closer than `0.55 * L0` are deduplicated.
+- **Exit Gate**:
+  - `(cd android && ./gradlew :tasbih-detector:testDebugUnitTest)` passes 100%.
+
+### Phase 3 — Native Hardware Integration (CameraX, MediaPipe, AudioRecord, ONNX, Enrollment & Announcer)
+- **Deliverables**:
+  - Implement `SileroVadEngine.kt` and `OpenWakeWordEmbeddingExtractor.kt` (dynamically verifying tensor names/shapes on session init and closing every native tensor/result).
+  - Implement `AudioCaptureController.kt` (high-priority thread, optional hardware `NoiseSuppressor`, clean start/stop lifecycle).
+  - Implement `HeadlessCameraController.kt` (headless `ImageAnalysis`, MediaPipe `LIVE_STREAM`, rotation handling, adaptive 25/5 FPS, thermal throttling, luma extraction) and `FramingPreviewView.kt` (enrollment/alignment preview only).
+  - Implement `MilestoneAnnouncer.kt` (bundled chime + Android `TextToSpeech` + `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` + `fusionEngine.muteAudioFor(...)`).
+  - Wire full enrollment state machine, live session lifecycle, `VolumeKeyDispatcher.kt` (hooked cleanly in `MainActivity.kt`), and throttled event emission in `TasbihDetectorModule.kt`.
+- **Exit Gate**:
+  - `npm run typecheck` passes.
+  - `./build.sh --debug` compiles native Kotlin + ONNX + MediaPipe + CameraX cleanly with zero warnings/errors.
+
+### Phase 4 — SQLite Layer, AMOLED Driving UI, Guided Enrollment & History
+- **Deliverables**:
+  - Implement `src/db/schema.ts`, `client.ts`, `repository.ts` (including starter tasbih seeding and atomic daily/session upserts) + `src/services/milestones.ts` + `src/services/detectorBridge.ts` + `src/store/useTasbihStore.ts`.
+  - Write TypeScript unit tests (`tests/repository.test.ts`, `tests/milestones.test.ts`) runnable via `npm test` (`node --import tsx --test tests/*.test.ts`).
+  - Build all 5 screens (`Counter`, `Tasbihs`, `Enroll/[id]`, `History`, `Settings`) and components (`CounterDisplay`, `StatusIndicator`, `DiagnosticOverlay`, `FramingCheckModal`) matching §7 design tokens and safety rules.
+  - Handle runtime permission requests (`CAMERA`, `RECORD_AUDIO`) gracefully: if camera is denied, allow `Mic Only` mode with clear prompt; if mic is denied, allow `Lips Only` mode.
+- **Exit Gate**:
+  - `npm run typecheck` passes.
+  - `npm test` passes.
+  - `(cd android && ./gradlew :tasbih-detector:testDebugUnitTest)` passes.
+  - `./build.sh` builds a signed release APK (`dist/tasbih-0.1.0-release.apk`).
+
+### Phase 5 — On-Device Validation & Calibration Tuning Checklist
+Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD enabled:
+1. **Enrollment sanity**: Enroll *SubhanAllah* (4 reps) in ~15 seconds; verify `audioThresholdBal` and `lipThresholdBal` are non-zero and reasonable; verify instant test screen ticks on 1 aloud + 1 silent rep.
+2. **Zero double-count test (`Auto`, quiet)**: Recite 33× out loud while facing front camera → counter reads `33` (±1), majority tagged `audio+lip`.
+3. **Silent lip-sync test (`Auto` & `Lips Only`)**: Recite 33× moving lips silently → counter reads `33` (±2); yawn 3×, smile 3×, turn head left/right 3× → `0` false counts.
+4. **Noisy environment test (`Auto` & `Mic Only`)**: Play car cabin/highway/AC noise nearby (or test in moving car) while reciting aloud → audio still tracks; drop voice to silent lips → lip engine continues counting seamlessly.
+5. **Anti-radio veto test (`Auto`)**: Play someone else's speech / radio loud near phone while keeping driver lips still facing camera → `0` false counts (`lastVetoReason = veto_still_lips`).
+6. **Self-chime immunity**: Reach `33` with Voice/TTS milestone enabled → app announces `"33"` and does **not** jump to `34`.
+7. **Low-light & thermal check**: Cover front camera / dim room → status dot turns amber (`Dim Light`), audio continues counting; run 20-minute session → check device temperature & memory stability.
+
+---
+
+## 11. Critical Pitfalls & Guardrails for the Coding Agent
+
+1. **Audio Input Scaling Mismatch**: Silero VAD v5 expects `Float32` in `[-1.0f, 1.0f]`; `openWakeWord`'s `melspectrogram.onnx` expects `Float32` in **`[-32768f, 32767f]`** (`short.toFloat()`). Mixing these silently breaks detection!
+2. **Mandatory Mel Normalization**: Always apply `(mel / 10.0f) + 2.0f` to `melspectrogram.onnx` output before feeding `embedding_model.onnx`. Without it, embeddings collapse.
+3. **Silero VAD v5 64-Sample Context**: Do NOT pass raw 512 samples directly to Silero VAD v5; prepend the last 64 samples of the previous chunk to form `[1, 576]` (and verify `sr` tensor type from `ortSession.inputInfo["sr"]`).
+4. **Compressed APK Assets Break Native Memory-Mapping**: Ensure `noCompress += ["task", "onnx"]` is set in `android/app/build.gradle`.
+5. **ONNX & CameraX Native Leaks**: Always `.close()` every `OnnxTensor`, `OrtSession.Result`, and `ImageProxy` in `try/finally` or Kotlin `.use {}`.
+6. **Camera Rotation**: Never assume portrait sensor orientation — always forward `imageProxy.imageInfo.rotationDegrees` to MediaPipe `ImageProcessingOptions`.
+7. **Never Mount Preview While Driving**: Keep `TasbihFramingPreviewView` strictly inside enrollment and the optional 5s alignment modal; during counting, CameraX must run `ImageAnalysis`-only.
+8. **Self-Counting Chimes/TTS**: Every call to `MilestoneAnnouncer` must invoke `fusionEngine.muteAudioFor(durationMs + 350L)` *before* audio playback begins.
