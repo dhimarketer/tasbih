@@ -244,33 +244,33 @@ class LipUtteranceCounter(
 
   private fun paramsFor(sensitivity: String): Params = when (sensitivity) {
     "strict" -> Params(
-      onsetActivity = 0.018f,
-      offsetActivity = 0.009f,
+      onsetActivity = 0.016f,
+      offsetActivity = 0.008f,
       onsetHoldMs = 90f,
       offsetHoldMs = 230f,
       minDurationMs = 220f,
       maxDurationMs = 4500f,
-      minPeakMotion = 0.015f,
+      minPeakMotion = 0.013f,
       minVisualQuality = 0.25f,
     )
     "relaxed" -> Params(
-      onsetActivity = 0.007f,
-      offsetActivity = 0.0035f,
+      onsetActivity = 0.006f,
+      offsetActivity = 0.003f,
       onsetHoldMs = 40f,
       offsetHoldMs = 160f,
       minDurationMs = 110f,
       maxDurationMs = 5000f,
-      minPeakMotion = 0.005f,
+      minPeakMotion = 0.0045f,
       minVisualQuality = 0.08f,
     )
     else -> Params(
-      onsetActivity = 0.010f,
-      offsetActivity = 0.005f,
+      onsetActivity = 0.009f,
+      offsetActivity = 0.0045f,
       onsetHoldMs = 50f,
       offsetHoldMs = 200f,
       minDurationMs = 140f,
       maxDurationMs = 4500f,
-      minPeakMotion = 0.008f,
+      minPeakMotion = 0.007f,
       minVisualQuality = 0.12f,
     )
   }

@@ -36,6 +36,11 @@ class LipLandmarkExtractor {
   private var hasRestingMean = false
   private var prevCentered = FloatArray(18)
   private var hasPrevCentered = false
+  private var prevLipCentered = FloatArray(18)
+  private var hasPrevLipCentered = false
+  private var prevTimestampNs = 0L
+  private var smoothedActivity = 0f
+  private var hasActivity = false
   private val deltaHistory = ArrayDeque<TimedDelta>(8)
 
   fun reset() {
@@ -44,6 +49,11 @@ class LipLandmarkExtractor {
     hasRestingMean = false
     prevCentered = FloatArray(18)
     hasPrevCentered = false
+    prevLipCentered = FloatArray(18)
+    hasPrevLipCentered = false
+    prevTimestampNs = 0L
+    smoothedActivity = 0f
+    hasActivity = false
     deltaHistory.clear()
   }
 
@@ -170,6 +180,8 @@ class LipLandmarkExtractor {
     val centered = FloatArray(18)
     for (j in 0 until 18) centered[j] = smoothed[j] - restingMean[j]
 
+    // Legacy 6-delta tail kept in the 24-dim feature vector for template
+    // compatibility; lip activity below uses lip-only articulators.
     val deltaIndices = intArrayOf(0, 2, 8, 10, 11, 12)
     val deltas = FloatArray(6)
     if (hasPrevCentered) {
@@ -180,23 +192,49 @@ class LipLandmarkExtractor {
     prevCentered = centered.copyOf()
     hasPrevCentered = true
 
-    var instSq = 0f
-    for (v in deltas) instSq += v * v
-    val instantMotionRms = sqrt(instSq / deltas.size)
+    // Lip-only motion signal: ignore jaw/chin/face-mesh dimensions (dim 7
+    // jawDrop, dim 8 jawOpen, dims 2/3 mouth-width & width outer) so nodding,
+    // chewing or jaw movement does not masquerade as lip articulation.
+    val lipVelocityDims = intArrayOf(0, 1, 4, 9, 10, 11, 12)
+    val lipDisplacementDims = intArrayOf(0, 1, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17)
+    val dtMs = if (prevTimestampNs > 0L && timestampNs > prevTimestampNs) {
+      (timestampNs - prevTimestampNs) / 1_000_000f
+    } else {
+      40f
+    }
+    val timeScale = (40f / dtMs.coerceIn(20f, 160f)).coerceIn(0.4f, 2.0f)
+    val lipDeltas = FloatArray(lipVelocityDims.size)
+    if (hasPrevLipCentered) {
+      for (k in lipVelocityDims.indices) {
+        val idx = lipVelocityDims[k]
+        lipDeltas[k] = (centered[idx] - prevLipCentered[idx]) * timeScale
+      }
+    }
+    prevLipCentered = centered.copyOf()
+    hasPrevLipCentered = true
+    prevTimestampNs = timestampNs
 
-    // Displacement of primary speech articulators from resting baseline.
-    val artIndices = intArrayOf(0, 1, 8, 10, 11, 12, 16, 17)
+    var instSq = 0f
+    for (v in lipDeltas) instSq += v * v
+    val instantMotionRms = sqrt(instSq / lipDeltas.size)
+
+    // Lip-only displacement from resting mouth shape.
     var artSq = 0f
-    for (idx in artIndices) {
+    for (idx in lipDisplacementDims) {
       val v = centered[idx]
       artSq += v * v
     }
-    val articulationDev = sqrt(artSq / artIndices.size)
-    val articulationActivity = max(instantMotionRms, 0.45f * articulationDev)
+    val articulationDev = sqrt(artSq / lipDisplacementDims.size)
+    val rawActivity = max(instantMotionRms, 0.45f * articulationDev)
+    // Light EMA to tame single-frame landmark/blendshape spikes (exaggerated
+    // motions) while preserving real mouth articulation timing.
+    smoothedActivity = if (!hasActivity) rawActivity else 0.45f * rawActivity + 0.55f * smoothedActivity
+    hasActivity = true
+    val articulationActivity = smoothedActivity
 
     // Time-bounded (~300 ms) sliding window so lipMotionRms behaves consistently
     // across 10 FPS and 25 FPS Android devices.
-    deltaHistory.addLast(TimedDelta(timestampNs, deltas.copyOf()))
+    deltaHistory.addLast(TimedDelta(timestampNs, lipDeltas.copyOf()))
     while (deltaHistory.size > 8) deltaHistory.removeFirst()
     while (deltaHistory.size > 2 && timestampNs - deltaHistory.first().timestampNs > 300_000_000L) {
       deltaHistory.removeFirst()

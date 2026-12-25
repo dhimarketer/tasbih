@@ -1,7 +1,6 @@
 package expo.modules.tasbihdetector.camera
 
 import kotlin.math.abs
-import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -12,24 +11,38 @@ data class HeadPose(val yawDeg: Float, val pitchDeg: Float)
 object PoseEstimator {
   /**
    * MediaPipe's facialTransformationMatrix is a 4x4 OpenGL-style column-major
-   * matrix. For a rotation matrix R stored column-major, flat index:
-   *   m[0] = R[0][0], m[2] = R[2][0], m[6] = R[1][2]
-   * yaw   = atan2(-R[2][0], R[0][0])
-   * pitch = asin(R[1][2])
+   * matrix: flat[col * 4 + row].
+   *   r00=m[0], r10=m[1], r20=m[2], r21=m[6], r22=m[10]
+   *   yaw   = atan2(-r20, sqrt(r00² + r10²))
+   *   pitch = atan2(r21, r22)
+   * This avoids the asin() distortion that made natural dashboard angles look
+   * "Turned" whenever yaw and pitch combined.
    * Verified by LipLandmarkExtractorTest with synthetic rotation matrices.
    */
   fun fromColumnMajorMatrix(m: FloatArray?): HeadPose {
     if (m == null || m.size < 16) return HeadPose(0f, 0f)
-    val yaw = Math.toDegrees(atan2((-m[2]).toDouble(), m[0].toDouble())).toFloat()
-    val pitch = Math.toDegrees(asin(m[6].coerceIn(-1f, 1f).toDouble())).toFloat()
+    val r00 = m[0]
+    val r10 = m[1]
+    val r20 = m[2]
+    val r21 = m[6]
+    val r22 = m[10]
+    val sy = sqrt(r00 * r00 + r10 * r10)
+    val yaw = Math.toDegrees(atan2(-r20.toDouble(), sy.toDouble())).toFloat()
+    val pitch = Math.toDegrees(atan2(r21.toDouble(), r22.toDouble())).toFloat()
     return HeadPose(yaw, pitch)
   }
 
   fun fromRowMajorMatrix(m: FloatArray?): HeadPose {
     if (m == null || m.size < 16) return HeadPose(0f, 0f)
-    // Transpose into column-major indices used above.
-    val yaw = Math.toDegrees(atan2((-m[8]).toDouble(), m[0].toDouble())).toFloat()
-    val pitch = Math.toDegrees(asin(m[9].coerceIn(-1f, 1f).toDouble())).toFloat()
+    // Row-major flat[row * 4 + col] → same rotation entries as above.
+    val r00 = m[0]
+    val r10 = m[4]
+    val r20 = m[8]
+    val r21 = m[9]
+    val r22 = m[10]
+    val sy = sqrt(r00 * r00 + r10 * r10)
+    val yaw = Math.toDegrees(atan2(-r20.toDouble(), sy.toDouble())).toFloat()
+    val pitch = Math.toDegrees(atan2(r21.toDouble(), r22.toDouble())).toFloat()
     return HeadPose(yaw, pitch)
   }
 }
@@ -56,8 +69,11 @@ data class ArtifactVetoResult(
  * flat-line). Operates on LipLandmarkExtractor.LipFeatureFrame sequences.
  */
 class LipArtifactFilter(
-  private val maxYawDeg: Float = 35f,
-  private val maxPitchDeg: Float = 30f,
+  // Lip geometry is eye-line/roll normalized, so moderate dashboard/head
+  // angles are still readable; don't reject natural car-mount poses as
+  // "Turned". Only clearly away-from-camera poses should pause lip reading.
+  private val maxYawDeg: Float = 48f,
+  private val maxPitchDeg: Float = 42f,
 ) {
   companion object {
     const val FLAT_MOTION_FLOOR = 0.012f
