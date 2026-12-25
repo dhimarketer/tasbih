@@ -1,3 +1,4 @@
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -23,6 +24,7 @@ export default function EnrollScreen() {
   const tasbihId = Array.isArray(params.id) ? params.id[0] : params.id;
 
   const tasbihs = useTasbihStore((s) => s.tasbihs);
+  const settings = useTasbihStore((s) => s.settings);
   const enrollment = useTasbihStore((s) => s.enrollment);
   const verificationMode = useTasbihStore((s) => s.verificationMode);
   const verificationCount = useTasbihStore((s) => s.verificationCount);
@@ -30,24 +32,37 @@ export default function EnrollScreen() {
   const startEnrollment = useTasbihStore((s) => s.startEnrollment);
   const redoLastRep = useTasbihStore((s) => s.redoLastRep);
   const cancelEnrollment = useTasbihStore((s) => s.cancelEnrollment);
+  const clearEnrollment = useTasbihStore((s) => s.clearEnrollment);
   const startVerification = useTasbihStore((s) => s.startVerification);
   const stopSession = useTasbihStore((s) => s.stopSession);
   const saveTemplateForTasbih = useTasbihStore((s) => s.saveTemplateForTasbih);
+  const updateTasbihAction = useTasbihStore((s) => s.updateTasbihAction);
   const setSensitivityAction = useTasbihStore((s) => s.setSensitivity);
 
-  const [sensitivity, setSensitivity] = useState<SensitivityPreset>('balanced');
+  const [sensitivity, setSensitivity] = useState<SensitivityPreset>(settings.sensitivity);
+  const [flowReady, setFlowReady] = useState(false);
   const startedRef = useRef(false);
   const finishedRef = useRef(false);
   const verificationStartedRef = useRef(false);
 
   const tasbih = tasbihs.find((t) => t.id === tasbihId) ?? null;
-  const progress = enrollment.progress;
+  const progress = flowReady ? enrollment.progress : null;
   const state = progress?.state ?? 'aligning';
   const template = progress?.template ?? null;
 
   useEffect(() => {
+    activateKeepAwakeAsync('tasbih-enroll').catch(() => {});
+    return () => {
+      deactivateKeepAwake('tasbih-enroll').catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
     if (!tasbihId || startedRef.current) return;
     startedRef.current = true;
+    // Clear any stale progress from a previous tasbih before starting.
+    clearEnrollment();
+    setFlowReady(true);
     void startEnrollment(tasbihId, TARGET_REPS);
     return () => {
       // Best-effort cleanup if the user leaves mid-flow.
@@ -58,24 +73,27 @@ export default function EnrollScreen() {
       } else if (store.verificationMode) {
         void store.stopSession();
       }
+      store.clearEnrollment();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tasbihId]);
 
   // Start live verification session once enrollment completes.
   useEffect(() => {
+    if (!flowReady) return;
     if (state === 'completed' && template && !verificationStartedRef.current) {
       verificationStartedRef.current = true;
       void startVerification(template, sensitivity);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, template]);
+  }, [flowReady, state, template]);
 
   const handleSave = async () => {
     if (!tasbihId || !template) return;
     finishedRef.current = true;
-    await saveTemplateForTasbih(tasbihId, template);
     await stopSession();
+    await updateTasbihAction(tasbihId, { sensitivity });
+    await saveTemplateForTasbih(tasbihId, template);
     router.replace('/');
   };
 
@@ -83,6 +101,7 @@ export default function EnrollScreen() {
     if (!tasbihId || !template) return;
     finishedRef.current = true;
     await stopSession();
+    await updateTasbihAction(tasbihId, { sensitivity });
     await saveTemplateForTasbih(tasbihId, template);
     router.replace('/');
   };
@@ -91,12 +110,15 @@ export default function EnrollScreen() {
     finishedRef.current = true;
     await stopSession();
     if (enrollment.active) await cancelEnrollment();
+    clearEnrollment();
     router.back();
   };
 
   const handleRetry = () => {
     startedRef.current = true;
     verificationStartedRef.current = false;
+    clearEnrollment();
+    setFlowReady(true);
     if (tasbihId) void startEnrollment(tasbihId, TARGET_REPS);
   };
 
@@ -280,11 +302,9 @@ export default function EnrollScreen() {
           </View>
         )}
 
-        {state !== 'completed' && state !== 'error' ? (
-          <Pressable style={styles.backBtn} onPress={handleBack}>
-            <Text style={styles.backBtnText}>Cancel</Text>
-          </Pressable>
-        ) : null}
+        <Pressable style={styles.backBtn} onPress={handleBack}>
+          <Text style={styles.backBtnText}>{state === 'completed' ? 'Discard & Back' : 'Cancel'}</Text>
+        </Pressable>
       </ScrollView>
     </SafeAreaView>
   );

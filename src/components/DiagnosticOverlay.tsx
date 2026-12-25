@@ -52,7 +52,7 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 12,
     right: 12,
-    bottom: 12,
+    top: 72,
     backgroundColor: 'rgba(13,17,15,0.92)',
     borderColor: colors.border,
     borderWidth: 1,

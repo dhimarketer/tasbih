@@ -12,7 +12,6 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Milestone feedback: bundled chime, Android TTS voice, haptic, or silent.
@@ -23,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MilestoneAnnouncer(private val context: Context) {
   private var tts: TextToSpeech? = null
   private var ttsReady = false
-  private var pendingSpeak: Pair<String, Bundle>? = null
+  private var pendingSpeak: Triple<String, Bundle, (Long) -> Unit>? = null
 
   fun announce(
     type: String,
@@ -35,8 +34,8 @@ class MilestoneAnnouncer(private val context: Context) {
     beforePlay(durationMs + 350L)
 
     when (type) {
-      "chime" -> playChime(durationMs)
-      "voice" -> speak(text ?: "33")
+      "chime" -> playChime()
+      "voice" -> speak(text ?: "33", beforePlay)
       "haptic" -> vibrate()
       "silent" -> Unit
       else -> Unit
@@ -61,43 +60,55 @@ class MilestoneAnnouncer(private val context: Context) {
     pendingSpeak = null
   }
 
-  private fun playChime(durationMs: Long) {
+  private fun playChime() {
     val resId = context.resources.getIdentifier("milestone_chime", "raw", context.packageName)
-    if (resId == 0) {
-      // Fallback: tiny synthesized beep via ToneGenerator is not needed; stay quiet.
-      return
-    }
+    if (resId == 0) return
+
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val focusRequest = requestFocus(audioManager, AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
     runCatching {
-      val player = MediaPlayer.create(context, resId)
-      if (player != null) {
-        player.setOnCompletionListener { mp ->
-          runCatching { mp.release() }
-          abandonFocus(audioManager, focusRequest)
-        }
-        player.start()
-      } else {
+      val afd = context.resources.openRawResourceFd(resId)
+      if (afd == null) {
+        abandonFocus(audioManager, focusRequest)
+        return
+      }
+      val player = MediaPlayer()
+      val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+      player.setAudioAttributes(attrs)
+      afd.use {
+        player.setDataSource(it.fileDescriptor, it.startOffset, it.length)
+      }
+      player.setOnCompletionListener { mp ->
+        runCatching { mp.release() }
         abandonFocus(audioManager, focusRequest)
       }
+      player.setOnErrorListener { mp, _, _ ->
+        runCatching { mp.release() }
+        abandonFocus(audioManager, focusRequest)
+        true
+      }
+      player.prepare()
+      player.start()
     }.onFailure {
       abandonFocus(audioManager, focusRequest)
     }
   }
 
-  private fun speak(text: String) {
+  private fun speak(text: String, beforePlay: (Long) -> Unit) {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val focusRequest = requestFocus(audioManager, AudioAttributes.USAGE_ASSISTANT)
 
     val bundle = Bundle().apply {
-      putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, android.media.AudioManager.STREAM_MUSIC)
+      putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
       putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
     }
 
     val ready = ttsReady && tts != null
     if (ready) {
       tts!!.speak(text, TextToSpeech.QUEUE_FLUSH, bundle, "tasbih-milestone")
-      // Abandon focus after an estimated TTS duration.
       android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
         { abandonFocus(audioManager, focusRequest) },
         estimateDurationMs("voice", text),
@@ -105,22 +116,28 @@ class MilestoneAnnouncer(private val context: Context) {
       return
     }
 
-    pendingSpeak = text to bundle
+    pendingSpeak = Triple(text, bundle, beforePlay)
     val engine = TextToSpeech(context) { status ->
       if (status == TextToSpeech.SUCCESS) {
         ttsReady = true
         val pending = pendingSpeak
         pendingSpeak = null
         runCatching {
+          val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+          tts?.setAudioAttributes(attrs)
           tts?.language = Locale.US
           if (pending != null) {
+            // Re-arm the audio mute right when delayed first-time TTS actually begins speaking.
+            pending.third(estimateDurationMs("voice", pending.first) + 350L)
             tts?.speak(pending.first, TextToSpeech.QUEUE_FLUSH, pending.second, "tasbih-milestone")
           }
         }
       }
     }
     tts = engine
-    // Fallback focus release if TTS engine never initializes.
     android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
       { abandonFocus(audioManager, focusRequest) },
       3_000L,

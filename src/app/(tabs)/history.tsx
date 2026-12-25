@@ -1,6 +1,6 @@
 import { useFocusEffect } from 'expo-router';
 import { useCallback } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Rect } from 'react-native-svg';
 
@@ -33,8 +33,9 @@ export default function HistoryScreen() {
     }, [loadHistory])
   );
 
+  const { width: windowWidth } = useWindowDimensions();
   const maxBar = Math.max(1, ...history.last7Days.map((d) => d.total));
-  const chartWidth = 320;
+  const chartWidth = Math.max(220, Math.min(360, Math.round(windowWidth - spacing.lg * 4)));
   const chartHeight = 120;
   const barSlot = history.last7Days.length > 0 ? chartWidth / history.last7Days.length : 0;
   const barWidth = Math.max(8, barSlot * 0.5);

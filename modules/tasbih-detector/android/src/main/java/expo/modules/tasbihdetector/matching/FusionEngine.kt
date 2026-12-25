@@ -85,6 +85,7 @@ class FusionEngine(
   var lastCountEndNs: Long = Long.MIN_VALUE
     private set
 
+  @Volatile
   private var audioMutedUntilNs: Long = Long.MIN_VALUE
   private val recentEvents = ArrayList<StoredMatch>()
   private val confirmedEvents = ArrayList<StoredMatch>()

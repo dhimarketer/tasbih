@@ -25,7 +25,7 @@ export interface TasbihTemplateV1 {
 
 export interface StartSessionOptions {
   tasbihId: string;
-  template: TasbihTemplateV1;
+  template?: TasbihTemplateV1 | null;
   mode: DetectorMode;
   sensitivity: SensitivityPreset;
   useHardwareNoiseSuppressor: boolean;
@@ -56,6 +56,7 @@ export interface DetectorStatusEvent {
   cameraFps: number;
   thermalThrottled: boolean;
   lowLight: boolean;
+  cameraError?: string;
 }
 
 export interface EnrollmentProgressEvent {

@@ -2,7 +2,7 @@ import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { colors, spacing } from '@/constants/theme';
@@ -14,7 +14,14 @@ export default function RootLayout() {
   const ready = useTasbihStore((s) => s.ready);
   const error = useTasbihStore((s) => s.error);
   const initialize = useTasbihStore((s) => s.initialize);
+  const clearError = useTasbihStore((s) => s.clearError);
   const [fatalError, setFatalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!error) return;
+    const id = setTimeout(clearError, 6000);
+    return () => clearTimeout(id);
+  }, [error, clearError]);
 
   useEffect(() => {
     initialize()
@@ -39,11 +46,11 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <StatusBar style="light" />
       {error ? (
-        <View style={styles.errorBanner} pointerEvents="none">
+        <Pressable style={styles.errorBanner} onPress={clearError}>
           <Text style={styles.errorBannerText} numberOfLines={2}>
             {error}
           </Text>
-        </View>
+        </Pressable>
       ) : null}
       <Stack
         screenOptions={{

@@ -9,12 +9,14 @@ import kotlin.math.sqrt
 
 /**
  * openWakeWord shared-backbone speech embedder:
- *   melspectrogram.onnx (input 1280 raw-int16-scale Float32) -> (mel / 10) + 2
- *   -> 76 x 32 mel window -> embedding_model.onnx -> 96-dim L2-normalized vector
+ *   melspectrogram.onnx (input 480 overlap + 1280 new = 1760 raw-int16-scale Float32 -> 8 mel frames)
+ *   -> (mel / 10) + 2 -> 76 x 32 mel window (stride 8) -> embedding_model.onnx -> 96-dim L2-normalized vector
  *
  * CRITICAL SCALING INVARIANT: melspectrogram.onnx expects Float32 samples in
  * [-32768, 32767] (short.toFloat()), NOT normalized [-1, 1]. Silero VAD does the
- * opposite. Also, the (mel / 10) + 2 normalization must always be applied.
+ * opposite. Also, the (mel / 10) + 2 normalization and 480-sample STFT overlap
+ * must always be applied so every 1280-sample (80 ms) step yields 8 continuous
+ * mel frames (exact 12.5 Hz embedding cadence).
  */
 class OpenWakeWordEmbeddingExtractor(
   assetManager: AssetManager,
@@ -24,8 +26,9 @@ class OpenWakeWordEmbeddingExtractor(
   override val frameMs: Int = 80
 
   private companion object {
-    const val MEL_SAMPLES = 1280 // 80 ms at 16 kHz
-    const val MEL_FRAMES_PER_RUN = 5
+    const val MEL_OVERLAP_SAMPLES = 480 // 30 ms STFT overlap (3 hops of 160)
+    const val MEL_STEP_SAMPLES = 1280 // 80 ms new audio at 16 kHz -> 8 mel frames
+    const val MEL_INPUT_SAMPLES = MEL_OVERLAP_SAMPLES + MEL_STEP_SAMPLES // 1760
     const val MEL_BINS = 32
     const val EMBEDDING_WINDOW = 76
     const val EMBEDDING_STRIDE_FRAMES = 8
@@ -38,7 +41,7 @@ class OpenWakeWordEmbeddingExtractor(
   private val melInputName: String
   private val embedInputName: String
 
-  private val pending = FloatArray(MEL_SAMPLES)
+  private val melInput = FloatArray(MEL_INPUT_SAMPLES)
   private var pendingCount = 0
 
   private val melBuffer = ArrayDeque<FloatArray>(MEL_BUFFER_CAPACITY)
@@ -54,6 +57,7 @@ class OpenWakeWordEmbeddingExtractor(
   }
 
   override fun reset() {
+    melInput.fill(0f)
     pendingCount = 0
     melBuffer.clear()
     newMelFrames = 0
@@ -62,9 +66,12 @@ class OpenWakeWordEmbeddingExtractor(
   override fun processChunk(pcm: ShortArray, timestampNs: Long): List<AudioFeatureFrame> {
     val out = ArrayList<AudioFeatureFrame>(2)
     for (sample in pcm) {
-      pending[pendingCount++] = sample.toFloat() // raw int16 scale!
-      if (pendingCount == MEL_SAMPLES) {
+      melInput[MEL_OVERLAP_SAMPLES + pendingCount] = sample.toFloat() // raw int16 scale!
+      pendingCount++
+      if (pendingCount == MEL_STEP_SAMPLES) {
         processMelWindow(timestampNs, out)
+        // Shift last 480 samples into overlap prefix for bit-exact continuity.
+        System.arraycopy(melInput, MEL_STEP_SAMPLES, melInput, 0, MEL_OVERLAP_SAMPLES)
         pendingCount = 0
       }
     }
@@ -72,8 +79,8 @@ class OpenWakeWordEmbeddingExtractor(
   }
 
   private fun processMelWindow(timestampNs: Long, out: MutableList<AudioFeatureFrame>) {
-    val inputBuffer = FloatBuffer.wrap(pending.copyOf(MEL_SAMPLES))
-    OnnxTensor.createTensor(env, inputBuffer, longArrayOf(1, MEL_SAMPLES.toLong())).use { input ->
+    val inputBuffer = FloatBuffer.wrap(melInput.copyOf(MEL_INPUT_SAMPLES))
+    OnnxTensor.createTensor(env, inputBuffer, longArrayOf(1, MEL_INPUT_SAMPLES.toLong())).use { input ->
       melSession.run(mapOf(melInputName to input)).use { result ->
         val outputTensor = result.get(0) as OnnxTensor
         val flat = outputTensor.floatBuffer

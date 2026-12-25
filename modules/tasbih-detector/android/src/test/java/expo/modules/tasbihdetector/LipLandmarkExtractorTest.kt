@@ -56,15 +56,28 @@ class LipLandmarkExtractorTest {
     }
   }
 
+  private fun openMouthLandmarks(): Array<FloatArray> {
+    val landmarks = baseLandmarks()
+    // Open mouth vertically while keeping eye anchors fixed.
+    landmarks[13] = floatArrayOf(0.48f, 0.56f, 0f)
+    landmarks[14] = floatArrayOf(0.48f, 0.64f, 0f)
+    landmarks[0] = floatArrayOf(0.48f, 0.55f, 0f)
+    landmarks[17] = floatArrayOf(0.48f, 0.65f, 0f)
+    landmarks[152] = floatArrayOf(0.50f, 0.78f, 0f)
+    return landmarks
+  }
+
   @Test
   fun geometricRatiosAreInvariantToRotationAndScale() {
-    val base = baseLandmarks()
+    val rest = baseLandmarks()
+    val open = openMouthLandmarks()
     val extractor = LipLandmarkExtractor()
-    val reference = extractor.extract(base.toList(), emptyMap(), 0L)
-    // Verify the ratios are sane/non-zero before invariance checks.
-    assertTrue(reference.features[0] > 0.01f)
-    assertTrue(reference.features[2] > 0.01f)
-    assertTrue(reference.features[7] > 0.01f)
+    // Frame 0 initializes the resting baseline; frame 1 measures articulated delta from rest.
+    extractor.extract(rest.toList(), emptyMap(), 0L)
+    val reference = extractor.extract(open.toList(), emptyMap(), 40_000_000L)
+    assertTrue(reference.features[0] > 0.05f)
+    assertTrue(reference.features[1] > 0.05f)
+    assertTrue(reference.features[7] > 0.02f)
 
     val cases = listOf(
       Pair(20.0, 0.5),
@@ -74,8 +87,8 @@ class LipLandmarkExtractorTest {
     )
     for ((rotation, scale) in cases) {
       extractor.reset()
-      val transformed = transform(base, rotation, scale)
-      val frame = extractor.extract(transformed, emptyMap(), 0L)
+      extractor.extract(transform(rest, rotation, scale), emptyMap(), 0L)
+      val frame = extractor.extract(transform(open, rotation, scale), emptyMap(), 40_000_000L)
       for (d in 0..7) {
         assertEquals(
           "dim $d mismatch for rotation=$rotation scale=$scale",
@@ -129,7 +142,9 @@ class LipLandmarkExtractorTest {
     val ratio = (d13 / iod).toFloat()
     val extractor = LipLandmarkExtractor()
     val frame = extractor.extract(scaled, emptyMap(), 0L)
-    // First frame centered by (1 - alpha) = 0.98 baseline update.
-    assertTrue(kotlin.math.abs(frame.features[0] - ratio) < 0.05f)
+    assertEquals(ratio, frame.marInner, 1e-3f)
+    // First frame initializes resting baseline so centered features start at 0.
+    assertEquals(0f, frame.features[0], 1e-4f)
+    assertEquals(ratio, extractor.restingBaseline()[0], 1e-3f)
   }
 }

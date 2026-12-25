@@ -151,6 +151,8 @@ interface TasbihState {
   startEnrollment: (tasbihId: string, targetReps?: number) => Promise<void>;
   redoLastRep: () => Promise<void>;
   cancelEnrollment: () => Promise<void>;
+  clearEnrollment: () => void;
+  clearError: () => void;
   startVerification: (template: TasbihTemplateV1, sensitivity: SensitivityPreset) => Promise<void>;
   handleNativeCount: (event: CountEvent) => Promise<void>;
   handleNativeCountConfirmed: (event: CountConfirmedEvent) => Promise<void>;
@@ -342,6 +344,7 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
       const db = await getDb();
       await saveTemplate(db as any, id, JSON.stringify(template), Date.now());
       await get().refreshTasbihs();
+      set({ enrollment: { active: false, progress: null } });
     } catch (e) {
       set({ error: errorText(e) });
     }
@@ -356,18 +359,21 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
       return false;
     }
     const template = parseTemplate(tasbih.templateJson);
-    if (!template) {
-      set({ error: 'Calibrate this tasbih before starting.' });
-      return false;
-    }
+    const calibrated = template != null;
 
-    const desiredMode = state.mode ?? state.settings.defaultMode;
+    // Uncalibrated tasbihs run in voice-only (mic) mode without requiring camera or calibration.
+    const desiredMode: DetectorMode = calibrated ? (state.mode ?? state.settings.defaultMode) : 'mic';
     const perms = await ensureDetectorPermissions(desiredMode);
     if (!perms.granted) {
       set({ error: perms.error ?? 'Permissions are required.' });
       return false;
     }
-    const effectiveMode = perms.effectiveMode;
+    const effectiveMode: DetectorMode = calibrated ? perms.effectiveMode : 'mic';
+    const effectiveSensitivity = (
+      calibrated && tasbih.sensitivity !== 'balanced'
+        ? tasbih.sensitivity
+        : state.settings.sensitivity
+    ) as SensitivityPreset;
 
     try {
       const db = await getDb();
@@ -384,9 +390,9 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
       await TasbihDetector.setMode(effectiveMode);
       await TasbihDetector.startSession({
         tasbihId: tasbih.id,
-        template,
+        template: template ?? null,
         mode: effectiveMode,
-        sensitivity: (tasbih.sensitivity ?? state.settings.sensitivity) as SensitivityPreset,
+        sensitivity: effectiveSensitivity,
         useHardwareNoiseSuppressor: state.settings.hardwareNoiseSuppressor,
         diagnosticsEnabled: state.settings.diagnosticsEnabled,
       });
@@ -436,8 +442,29 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
   },
 
   setMode: async (mode) => {
-    set({ mode });
-    await TasbihDetector.setMode(mode).catch(() => {});
+    const state = get();
+    const tasbih = state.tasbihs.find((t) => t.id === state.activeTasbihId);
+    const calibrated = parseTemplate(tasbih?.templateJson) != null;
+    if (!calibrated && mode !== 'mic') {
+      set({
+        mode: 'mic',
+        error: 'Voice-only mode active. Calibrate this tasbih to enable lip tracking.',
+      });
+      return;
+    }
+
+    let targetMode = mode;
+    if (state.running) {
+      const perms = await ensureDetectorPermissions(mode);
+      if (!perms.granted) {
+        set({ error: perms.error ?? 'Required permission was denied.' });
+        return;
+      }
+      targetMode = perms.effectiveMode;
+    }
+
+    set({ mode: targetMode, error: null });
+    await TasbihDetector.setMode(targetMode).catch(() => {});
   },
 
   setSensitivity: async (sensitivity) => {
@@ -508,6 +535,9 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
     } catch (e) {
       set({ error: errorText(e) });
     }
+    if (patch.sensitivity !== undefined) {
+      await TasbihDetector.setSensitivity(patch.sensitivity).catch(() => {});
+    }
     if (patch.volumeKeysEnabled !== undefined) {
       await TasbihDetector.setVolumeButtonIntercept(patch.volumeKeysEnabled).catch(() => {});
     }
@@ -560,7 +590,16 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
 
   startEnrollment: async (tasbihId, targetReps = 4) => {
     try {
+      const prevSessionId = get().sessionId;
       await TasbihDetector.stopSession().catch(() => {});
+      if (prevSessionId) {
+        try {
+          const db = await getDb();
+          await endSession(db as any, prevSessionId, Date.now());
+        } catch {
+          // ignore
+        }
+      }
       const perms = await ensureEnrollmentPermissions();
       if (!perms.granted) {
         set({
@@ -623,6 +662,14 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
     await TasbihDetector.cancelEnrollment().catch(() => {});
     await TasbihDetector.stopAlignmentPreview().catch(() => {});
     set({ enrollment: { active: false, progress: null }, error: null });
+  },
+
+  clearEnrollment: () => {
+    set({ enrollment: { active: false, progress: null } });
+  },
+
+  clearError: () => {
+    set({ error: null });
   },
 
   startVerification: async (template, sensitivity) => {

@@ -29,6 +29,7 @@ class SileroVadEngine(
   private val state = FloatArray(2 * 1 * 128)
   private val input576 = FloatArray(576)
   private val probHistory = ArrayDeque<Float>(16)
+  private var silentChunks = 0
 
   private val stateShape = longArrayOf(2, 1, 128)
   private val inputShape = longArrayOf(1, 576)
@@ -64,6 +65,7 @@ class SileroVadEngine(
     context.fill(0f)
     state.fill(0f)
     probHistory.clear()
+    silentChunks = 0
   }
 
   /**
@@ -99,6 +101,17 @@ class SileroVadEngine(
 
           probHistory.addLast(prob)
           while (probHistory.size > 13) probHistory.removeFirst() // ~400 ms
+
+          // Reset RNN state after >10 s continuous silence to prevent long-drive drift.
+          if (prob < 0.15f) {
+            silentChunks++
+            if (silentChunks >= 313) { // ~10.0 s at 32 ms/chunk
+              state.fill(0f)
+              silentChunks = 0
+            }
+          } else {
+            silentChunks = 0
+          }
           return prob
         }
       }

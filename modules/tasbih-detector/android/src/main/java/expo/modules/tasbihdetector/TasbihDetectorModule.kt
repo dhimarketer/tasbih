@@ -15,6 +15,7 @@ import expo.modules.tasbihdetector.audio.BiquadHighPassFilter
 import expo.modules.tasbihdetector.audio.MfccCmvnFeatureExtractor
 import expo.modules.tasbihdetector.audio.OpenWakeWordEmbeddingExtractor
 import expo.modules.tasbihdetector.audio.SileroVadEngine
+import expo.modules.tasbihdetector.audio.VoiceUtteranceCounter
 import expo.modules.tasbihdetector.camera.HeadlessCameraController
 import expo.modules.tasbihdetector.camera.LipArtifactFilter
 import expo.modules.tasbihdetector.camera.LipLandmarkExtractor
@@ -58,6 +59,7 @@ class TasbihDetectorModule : Module() {
   private var artifactFilter: LipArtifactFilter? = null
   private var audioMatcher: SubsequenceDtwMatcher? = null
   private var lipMatcher: SubsequenceDtwMatcher? = null
+  private var voiceCounter: VoiceUtteranceCounter? = null
 
   // Audio DSP state (owned by audioDspExecutor)
   @Volatile
@@ -101,6 +103,7 @@ class TasbihDetectorModule : Module() {
   private var lastStatusKey = ""
   private var lastDiagEmitMs = 0L
   private var lastVetoReason: String? = null
+  private var lastCameraError: String? = null
 
   // ---- Enrollment state (owned by fusionExecutor) ----
   private var alignmentActive = false
@@ -125,6 +128,8 @@ class TasbihDetectorModule : Module() {
   private var enrollSilenceRunCount = 0
   private var lastEnrollProgressEmitMs = 0L
   private var lastVadProbNow = 0f
+  private var lastEnrollErrorMessage: String? = null
+  private var lastEnrollErrorUntilMs = 0L
 
   private val cameraListener = object : HeadlessCameraController.Listener {
     override fun onFaceFrame(
@@ -156,9 +161,11 @@ class TasbihDetectorModule : Module() {
 
     override fun onCameraError(message: String) {
       fusionExecutor.execute {
+        lastCameraError = message
         if (enrollmentActive) {
           emitEnrollmentProgress("error", errorMessage = message)
         }
+        emitStatusNow()
       }
     }
   }
@@ -188,6 +195,8 @@ class TasbihDetectorModule : Module() {
 
     OnDestroy {
       onFusionSync { stopInternal(emitStatus = false) }
+      cameraController?.release()
+      cameraController = null
       announcer?.release()
       announcer = null
       VolumeKeyDispatcher.onAdjust = null
@@ -211,7 +220,7 @@ class TasbihDetectorModule : Module() {
 
     AsyncFunction("setMode") { mode: String ->
       onFusionSync {
-        modeStr = normalizeMode(mode)
+        modeStr = if (running && template == null) "mic" else normalizeMode(mode)
         fusionEngine?.setMode(fusionModeFrom(modeStr))
         if (running) {
           syncPipelinesForMode()
@@ -298,10 +307,13 @@ class TasbihDetectorModule : Module() {
     }
 
     View(FramingPreviewView::class) {
+      Name("TasbihFramingPreviewView")
       Prop("active") { view: FramingPreviewView, active: Boolean ->
         view.visibility = if (active) android.view.View.VISIBLE else android.view.View.INVISIBLE
       }
-      Prop("oval") { _: FramingPreviewView, _: Boolean -> }
+      Prop("oval") { view: FramingPreviewView, oval: Boolean ->
+        view.setOvalClip(oval)
+      }
     }
   }
 
@@ -332,9 +344,9 @@ class TasbihDetectorModule : Module() {
 
     tasbihId = options["tasbihId"] as? String ?: ""
     val parsedTemplate = parseTemplate(options["template"])
-      ?: throw IllegalArgumentException("startSession requires a valid template")
     template = parsedTemplate
-    modeStr = normalizeMode(options["mode"] as? String ?: "auto")
+    // Uncalibrated sessions run voice-only (mic) without requiring camera or enrollment.
+    modeStr = if (parsedTemplate == null) "mic" else normalizeMode(options["mode"] as? String ?: "auto")
     sensitivityStr = (options["sensitivity"] as? String ?: "balanced").let {
       if (it == "strict" || it == "relaxed") it else "balanced"
     }
@@ -345,6 +357,25 @@ class TasbihDetectorModule : Module() {
     running = true
     VolumeKeyDispatcher.activeSession = true
 
+    if (parsedTemplate == null) {
+      val engine = FusionEngine(
+        mode = FusionMode.MIC_ONLY,
+        durationMs = 550f,
+        templateMeanMotion = 0f,
+        clockNs = { SystemClock.elapsedRealtimeNanos() },
+      )
+      fusionEngine = engine
+      voiceCounter = VoiceUtteranceCounter(sensitivityStr)
+      audioMatcher = null
+      lipMatcher = null
+      lipExtractor = null
+      artifactFilter = null
+      syncPipelinesForMode()
+      emitStatusNow()
+      return
+    }
+
+    voiceCounter = null
     val meanMotion = parsedTemplate.lipMeanMotion
     val engine = FusionEngine(
       mode = fusionModeFrom(modeStr),
@@ -407,11 +438,12 @@ class TasbihDetectorModule : Module() {
   private fun stopInternal(emitStatus: Boolean) {
     running = false
     alignmentActive = false
-    VolumeKeyDispatcher.activeSession = enrollmentActive
+    VolumeKeyDispatcher.activeSession = false
     stopAudioPipeline()
     stopCameraPipeline()
     audioMatcher = null
     lipMatcher = null
+    voiceCounter = null
     fusionEngine = null
     lipExtractor = null
     artifactFilter = null
@@ -420,6 +452,7 @@ class TasbihDetectorModule : Module() {
     vadHistory.clear()
     lipHistory.clear()
     lastStatusKey = ""
+    lastCameraError = null
     if (emitStatus) {
       lastStatusEmitMs = 0L
       sendStatusEvent()
@@ -446,6 +479,7 @@ class TasbihDetectorModule : Module() {
     lastDiagEmitMs = 0L
     lastStatusKey = ""
     lastVetoReason = null
+    lastCameraError = null
     lastVadProbNow = 0f
   }
 
@@ -461,6 +495,7 @@ class TasbihDetectorModule : Module() {
   }
 
   private fun applyThresholds() {
+    voiceCounter?.setSensitivity(sensitivityStr)
     val mult = when (sensitivityStr) {
       "strict" -> 0.82f
       "relaxed" -> 1.18f
@@ -503,18 +538,22 @@ class TasbihDetectorModule : Module() {
     ) == PackageManager.PERMISSION_GRANTED
     if (!hasMicPermission) return
 
+    val needEmbeddings = enrollmentActive || template != null
     val extractorId = if (enrollmentActive) "oww_v1" else template?.extractorId ?: "oww_v1"
-    if (vadEngine == null || featureExtractor == null || highPassFilter == null) {
+    if (vadEngine == null || (needEmbeddings && featureExtractor == null) || highPassFilter == null) {
       onAudioDspSync {
         if (vadEngine == null) {
           vadEngine = SileroVadEngine(context.assets)
         }
-        if (featureExtractor == null) {
+        if (needEmbeddings && featureExtractor == null) {
           featureExtractor = if (extractorId == "mfcc_cmvn_v1") {
             MfccCmvnFeatureExtractor()
           } else {
             OpenWakeWordEmbeddingExtractor(context.assets)
           }
+        } else if (!needEmbeddings && featureExtractor != null) {
+          runCatching { (featureExtractor as? AutoCloseable)?.close() }
+          featureExtractor = null
         }
         if (highPassFilter == null) {
           highPassFilter = BiquadHighPassFilter()
@@ -560,13 +599,20 @@ class TasbihDetectorModule : Module() {
       context,
       Manifest.permission.CAMERA,
     ) == PackageManager.PERMISSION_GRANTED
-    if (!hasCameraPermission) return
+    if (!hasCameraPermission) {
+      lastCameraError = "Camera permission not granted"
+      emitStatusNow()
+      return
+    }
 
     val owner = appContext.currentActivity as? LifecycleOwner
     if (owner == null) {
-      if (enrollmentActive) emitEnrollmentProgress("error", errorMessage = "Activity unavailable for camera")
+      lastCameraError = "Activity unavailable for camera"
+      if (enrollmentActive) emitEnrollmentProgress("error", errorMessage = lastCameraError)
+      emitStatusNow()
       return
     }
+    lastCameraError = null
     val controller = cameraController ?: HeadlessCameraController(context, cameraListener).also {
       cameraController = it
     }
@@ -594,9 +640,14 @@ class TasbihDetectorModule : Module() {
     } else emptyList()
 
     var clipped = 0
-    for (s in raw) {
+    var sumSq = 0.0
+    for (i in raw.indices) {
+      val s = raw[i]
       if (s == Short.MAX_VALUE || s == Short.MIN_VALUE) clipped++
+      val nf = normalized[i].toDouble()
+      sumSq += nf * nf
     }
+    val rms = if (normalized.isNotEmpty()) sqrt(sumSq / normalized.size).toFloat() else 0f
     val clippedFraction = clipped.toFloat() / max(raw.size, 1)
     val audioQuality = vad.audioQuality(clippedFraction)
 
@@ -617,6 +668,24 @@ class TasbihDetectorModule : Module() {
         while (enrollBufferedAudio.size > 180) enrollBufferedAudio.removeFirst() // ~14 s
         updateEnrollmentWithVad(timestampNs, prob)
         maybeEmitEnrollmentLive()
+      } else if (running && template == null) {
+        val counter = voiceCounter
+        val engine = fusionEngine
+        if (counter != null && engine != null) {
+          val match = counter.onChunk(timestampNs, prob, rms)
+          if (match != null) {
+            val results = engine.onMatch(
+              FusionMatch(
+                modality = Modality.AUDIO,
+                startNs = match.startNs,
+                endNs = match.endNs,
+                confidence = match.confidence,
+                durationMs = match.durationMs,
+              )
+            )
+            handleFusionResults(results)
+          }
+        }
       } else {
         for (f in frames) {
           audioFrameHistory.addLast(f)
@@ -683,6 +752,7 @@ class TasbihDetectorModule : Module() {
     lastLipMotion = frame.lipMotionRms
     lastLowLight = filter.lowLight(luma)
     lastFaceSeenNs = SystemClock.elapsedRealtimeNanos()
+    lastCameraError = null
 
     if (enrollmentActive) {
       handleEnrollmentLipFrameInternal(timestampNs, frame, q.quality, q.poseOk, q.lumaScore)
@@ -703,27 +773,37 @@ class TasbihDetectorModule : Module() {
       if (timestampNs - awayStartNs > 600_000_000L) {
         lipMatcher?.resetState()
       }
+      maybeEmitStatus()
+      maybeEmitDiagnostic()
       return
     } else {
       awayStartNs = 0L
     }
 
-    if (modeStr == "mic") return
-    val matcher = lipMatcher ?: return
-    val candidate = matcher.onFrame(timestampNs, frame.features)
-    lastLipDist = if (matcher.lastDistance.isFinite()) matcher.lastDistance else 0f
-    if (candidate == null) return
-    val engine = fusionEngine ?: return
-    val results = engine.onMatch(
-      FusionMatch(
-        modality = Modality.LIP,
-        startNs = candidate.startNs,
-        endNs = candidate.endNs,
-        confidence = candidate.confidence,
-        durationMs = candidate.durationMs,
-      )
-    )
-    handleFusionResults(results)
+    if (modeStr != "mic") {
+      val matcher = lipMatcher
+      if (matcher != null) {
+        val candidate = matcher.onFrame(timestampNs, frame.features)
+        lastLipDist = if (matcher.lastDistance.isFinite()) matcher.lastDistance else 0f
+        if (candidate != null) {
+          val engine = fusionEngine
+          if (engine != null) {
+            val results = engine.onMatch(
+              FusionMatch(
+                modality = Modality.LIP,
+                startNs = candidate.startNs,
+                endNs = candidate.endNs,
+                confidence = candidate.confidence,
+                durationMs = candidate.durationMs,
+              )
+            )
+            handleFusionResults(results)
+          }
+        }
+      }
+    }
+    maybeEmitStatus()
+    maybeEmitDiagnostic()
   }
 
   private fun handleFusionResults(results: List<FusionResult>) {
@@ -779,8 +859,10 @@ class TasbihDetectorModule : Module() {
     enrollActiveRep = false
     enrollVoiceRunCount = 0
     enrollSilenceRunCount = 0
+    lastEnrollErrorMessage = null
+    lastEnrollErrorUntilMs = 0L
     modeStr = "auto"
-    VolumeKeyDispatcher.activeSession = true
+    VolumeKeyDispatcher.activeSession = false
 
     lipExtractor = LipLandmarkExtractor()
     artifactFilter = LipArtifactFilter()
@@ -959,6 +1041,22 @@ class TasbihDetectorModule : Module() {
     lastRepDurationMs: Long? = null,
     errorMessage: String? = null,
   ) {
+    val nowMs = SystemClock.elapsedRealtime()
+    if (errorMessage != null) {
+      lastEnrollErrorMessage = errorMessage
+      lastEnrollErrorUntilMs = nowMs + 2_500L
+    } else if (lastRepDurationMs != null || state == "building" || state == "completed") {
+      lastEnrollErrorMessage = null
+      lastEnrollErrorUntilMs = 0L
+    }
+    val activeError = if (state == "error") {
+      errorMessage ?: lastEnrollErrorMessage
+    } else if (lastEnrollErrorMessage != null && nowMs < lastEnrollErrorUntilMs) {
+      lastEnrollErrorMessage
+    } else {
+      lastEnrollErrorMessage = null
+      null
+    }
     val payload = HashMap<String, Any?>()
     payload["state"] = state
     payload["lipsReady"] = enrollLipsReady
@@ -967,9 +1065,9 @@ class TasbihDetectorModule : Module() {
     if (lastRepDurationMs != null) payload["lastRepDurationMs"] = lastRepDurationMs.toDouble()
     payload["liveVadProb"] = lastVadProbNow.toDouble()
     payload["liveLipMotion"] = lastLipMotion.toDouble()
-    if (errorMessage != null) payload["errorMessage"] = errorMessage
+    if (activeError != null) payload["errorMessage"] = activeError
     sendEvent("onEnrollmentProgress", payload)
-    lastEnrollProgressEmitMs = SystemClock.elapsedRealtime()
+    lastEnrollProgressEmitMs = nowMs
   }
 
   private fun maybeEmitEnrollmentLive() {
@@ -1014,16 +1112,17 @@ class TasbihDetectorModule : Module() {
   }
 
   private fun sendStatusEvent(lipsState: String = computeLipsState()) {
-    val payload = mapOf(
-      "running" to (running || enrollmentActive),
-      "mode" to modeStr,
-      "lipsState" to lipsState,
-      "audioQuality" to lastAudioQuality.toDouble(),
-      "visualQuality" to lastVisualQuality.toDouble(),
-      "cameraFps" to ((cameraController?.currentFps() ?: 0f).toDouble()),
-      "thermalThrottled" to (cameraController?.isThermalThrottled ?: false),
-      "lowLight" to lastLowLight,
-    )
+    val payload = HashMap<String, Any?>()
+    payload["running"] = (running || enrollmentActive)
+    payload["mode"] = modeStr
+    payload["lipsState"] = lipsState
+    payload["audioQuality"] = lastAudioQuality.toDouble()
+    payload["visualQuality"] = lastVisualQuality.toDouble()
+    payload["cameraFps"] = (cameraController?.currentFps() ?: 0f).toDouble()
+    payload["thermalThrottled"] = (cameraController?.isThermalThrottled ?: false)
+    payload["lowLight"] = lastLowLight
+    val camErr = lastCameraError
+    if (!camErr.isNullOrEmpty()) payload["cameraError"] = camErr
     runCatching { sendEvent("onStatus", payload) }
   }
 

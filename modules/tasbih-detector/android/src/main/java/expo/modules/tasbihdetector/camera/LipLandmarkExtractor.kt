@@ -158,6 +158,11 @@ class LipLandmarkExtractor {
       }
     }
 
+    if (!hasRestingMean) {
+      smoothed.copyInto(restingMean)
+      hasRestingMean = true
+    }
+
     val centered = FloatArray(18)
     for (j in 0 until 18) centered[j] = smoothed[j] - restingMean[j]
 

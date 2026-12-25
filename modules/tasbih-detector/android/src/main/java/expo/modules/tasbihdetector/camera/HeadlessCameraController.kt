@@ -16,9 +16,9 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
-import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
@@ -28,6 +28,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.min
 
 /** Shared bridge between FramingPreviewView and the camera controller. */
 object CameraPreviewRegistry {
@@ -80,6 +82,14 @@ class HeadlessCameraController(
     val luma: Float,
   )
 
+  private data class FaceRoi(
+    val minX: Float,
+    val minY: Float,
+    val maxX: Float,
+    val maxY: Float,
+  )
+
+  @Volatile
   private var faceLandmarker: FaceLandmarker? = null
   private var cameraProvider: ProcessCameraProvider? = null
   private var imageAnalysis: ImageAnalysis? = null
@@ -89,6 +99,9 @@ class HeadlessCameraController(
   }
   private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
+  /** Monotonic generation preventing stale async stop/rebind callbacks from clobbering newer starts. */
+  private val generation = AtomicLong(0)
+
   @Volatile
   private var running = false
   @Volatile
@@ -97,10 +110,19 @@ class HeadlessCameraController(
   private var lastFaceSeenNs = 0L
   @Volatile
   private var thermalThrottled = false
+  @Volatile
+  private var lastFaceRoi: FaceRoi? = null
   private val pendingMeta = ConcurrentHashMap<Long, FrameMeta>()
   private val mpTimestamp = AtomicLong(0)
   private val processedTimestamps = ArrayDeque<Long>()
   private val frameLock = Any()
+
+  // Reusable per-frame buffers (owned by cameraExecutor). Use a 3-slot Bitmap
+  // ring so MediaPipe LIVE_STREAM never reads a Bitmap being overwritten.
+  private var packedBuffer: ByteArray? = null
+  private var rowBuffer: ByteArray? = null
+  private val bitmapRing = arrayOfNulls<Bitmap>(3)
+  private var bitmapSlot = 0
 
   val isRunning: Boolean
     get() = running
@@ -120,11 +142,13 @@ class HeadlessCameraController(
 
   fun start(owner: LifecycleOwner) {
     if (running) return
+    val startGen = generation.incrementAndGet()
     lifecycleOwner = owner
     running = true
     lastFaceSeenNs = SystemClock.elapsedRealtimeNanos()
     lastProcessedNs = 0L
     thermalThrottled = false
+    lastFaceRoi = null
 
     try {
       ensureFaceLandmarker()
@@ -135,16 +159,20 @@ class HeadlessCameraController(
     }
 
     CameraPreviewRegistry.onPreviewChanged = {
-      mainHandler.post { rebindCamera() }
+      mainHandler.post {
+        if (generation.get() == startGen && running) {
+          rebindCamera(startGen)
+        }
+      }
     }
 
     val providerFuture = ProcessCameraProvider.getInstance(context)
     providerFuture.addListener({
-      if (!running) return@addListener
+      if (generation.get() != startGen || !running) return@addListener
       try {
         val provider = providerFuture.get()
         cameraProvider = provider
-        rebindCamera()
+        rebindCamera(startGen)
       } catch (e: Throwable) {
         listener.onCameraError("CameraX init failed: ${e.message}")
       }
@@ -153,16 +181,29 @@ class HeadlessCameraController(
 
   fun stop() {
     running = false
+    val stopGen = generation.incrementAndGet()
     CameraPreviewRegistry.onPreviewChanged = null
     mainHandler.post {
+      // Only unbind if no newer start() has taken ownership.
+      if (generation.get() != stopGen) return@post
       runCatching { imageAnalysis?.clearAnalyzer() }
       runCatching { cameraProvider?.unbindAll() }
       cameraProvider = null
       imageAnalysis = null
     }
-    runCatching { faceLandmarker?.close() }
+    // Serialize FaceLandmarker.close() with analyzeFrame() on cameraExecutor so
+    // native MediaPipe is never closed while detectAsync() is in flight.
+    val toClose = faceLandmarker
     faceLandmarker = null
+    if (toClose != null) {
+      runCatching {
+        cameraExecutor.execute {
+          runCatching { toClose.close() }
+        }
+      }
+    }
     pendingMeta.clear()
+    lastFaceRoi = null
     synchronized(frameLock) { processedTimestamps.clear() }
   }
 
@@ -216,7 +257,7 @@ class HeadlessCameraController(
 
     analysis.setAnalyzer(cameraExecutor) { imageProxy ->
       try {
-        analyzeFrame(imageProxy)
+        if (running) analyzeFrame(imageProxy)
       } catch (e: Throwable) {
         runCatching { listener.onCameraError("Frame analysis failed: ${e.message}") }
       } finally {
@@ -226,12 +267,17 @@ class HeadlessCameraController(
     return analysis
   }
 
-  private fun rebindCamera() {
-    if (!running) return
+  private fun rebindCamera(expectedGen: Long) {
+    if (!running || generation.get() != expectedGen) return
     val provider = cameraProvider ?: return
     val owner = lifecycleOwner ?: return
 
     runCatching {
+      val selector = when {
+        provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+        provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+        else -> error("No camera available on this device")
+      }
       val analysis = imageAnalysis ?: buildImageAnalysis().also { imageAnalysis = it }
       val previewView = CameraPreviewRegistry.previewView
       val useCases = ArrayList<androidx.camera.core.UseCase>()
@@ -244,7 +290,7 @@ class HeadlessCameraController(
       provider.unbindAll()
       provider.bindToLifecycle(
         owner,
-        CameraSelector.DEFAULT_FRONT_CAMERA,
+        selector,
         *useCases.toTypedArray(),
       )
     }.onFailure { e ->
@@ -258,6 +304,7 @@ class HeadlessCameraController(
     if (lastProcessedNs != 0L && nowNs - lastProcessedNs < intervalNs) return
     lastProcessedNs = nowNs
 
+    val landmarker = faceLandmarker ?: return
     val width = imageProxy.width
     val height = imageProxy.height
     if (width <= 0 || height <= 0) return
@@ -267,11 +314,16 @@ class HeadlessCameraController(
     buffer.rewind()
     val rowStride = plane.rowStride
     val pixelStride = plane.pixelStride
-    val packed = ByteArray(width * height * 4)
+    val neededBytes = width * height * 4
+    val packed = packedBuffer?.takeIf { it.size == neededBytes }
+      ?: ByteArray(neededBytes).also { packedBuffer = it }
+
     if (pixelStride == 4 && rowStride == width * 4) {
       buffer.get(packed, 0, minOf(packed.size, buffer.remaining()))
     } else {
-      val row = ByteArray(width * 4)
+      val rowLen = width * 4
+      val row = rowBuffer?.takeIf { it.size == rowLen }
+        ?: ByteArray(rowLen).also { rowBuffer = it }
       for (y in 0 until height) {
         val rowOffset = y * rowStride
         if (rowOffset >= buffer.limit()) break
@@ -294,8 +346,16 @@ class HeadlessCameraController(
       }
     }
 
-    val luma = estimateCenterLuma(packed, width, height)
-    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val rotation = imageProxy.imageInfo.rotationDegrees
+    val luma = estimateLuma(packed, width, height, lastFaceRoi, rotation)
+    val slot = bitmapSlot
+    bitmapSlot = (bitmapSlot + 1) % bitmapRing.size
+    val existing = bitmapRing[slot]
+    val bitmap = if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+      existing
+    } else {
+      Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmapRing[slot] = it }
+    }
     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
 
     val tsMs = nextMpTimestamp()
@@ -309,13 +369,11 @@ class HeadlessCameraController(
     }
 
     val mpImage = BitmapImageBuilder(bitmap).build()
-    val rotation = imageProxy.imageInfo.rotationDegrees
     val processingOptions = ImageProcessingOptions.builder()
       .setRotationDegrees(rotation)
       .build()
 
-    val landmarker = faceLandmarker
-    if (landmarker == null) {
+    if (!running || faceLandmarker !== landmarker) {
       pendingMeta.remove(tsMs)
       return
     }
@@ -337,12 +395,40 @@ class HeadlessCameraController(
     }
   }
 
-  private fun estimateCenterLuma(packed: ByteArray, width: Int, height: Int): Float {
+  /**
+   * 16x16 grid luminance inside the face bounding box when a face is present,
+   * or the center 50% of the frame when no face has been detected yet.
+   */
+  private fun estimateLuma(
+    packed: ByteArray,
+    width: Int,
+    height: Int,
+    roi: FaceRoi?,
+    rotationDegrees: Int,
+  ): Float {
     val grid = 16
-    val x0 = width / 4
-    val x1 = (width * 3) / 4
-    val y0 = height / 4
-    val y1 = (height * 3) / 4
+    val x0: Int
+    val x1: Int
+    val y0: Int
+    val y1: Int
+    if (roi != null) {
+      // Map normalized upright landmark ROI back into unrotated sensor coordinates.
+      val (sx0, sy0, sx1, sy1) = when ((rotationDegrees % 360 + 360) % 360) {
+        90 -> floatArrayOf(roi.minY, 1f - roi.maxX, roi.maxY, 1f - roi.minX)
+        180 -> floatArrayOf(1f - roi.maxX, 1f - roi.maxY, 1f - roi.minX, 1f - roi.minY)
+        270 -> floatArrayOf(1f - roi.maxY, roi.minX, 1f - roi.minY, roi.maxX)
+        else -> floatArrayOf(roi.minX, roi.minY, roi.maxX, roi.maxY)
+      }
+      x0 = (sx0 * width).toInt().coerceIn(0, width - 1)
+      x1 = (sx1 * width).toInt().coerceIn(x0 + 1, width)
+      y0 = (sy0 * height).toInt().coerceIn(0, height - 1)
+      y1 = (sy1 * height).toInt().coerceIn(y0 + 1, height)
+    } else {
+      x0 = width / 4
+      x1 = (width * 3) / 4
+      y0 = height / 4
+      y1 = (height * 3) / 4
+    }
     var sum = 0.0
     var count = 0
     for (gy in 0 until grid) {
@@ -368,6 +454,7 @@ class HeadlessCameraController(
   }
 
   private fun handleResult(result: com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult) {
+    if (!running) return
     val tsMs = result.timestampMs()
     val meta = pendingMeta.remove(tsMs)
     val timestampNs = meta?.timestampNs ?: SystemClock.elapsedRealtimeNanos()
@@ -375,12 +462,33 @@ class HeadlessCameraController(
 
     val faces = result.faceLandmarks()
     if (faces.isNullOrEmpty()) {
+      lastFaceRoi = null
       listener.onNoFace(timestampNs, luma)
       return
     }
     lastFaceSeenNs = SystemClock.elapsedRealtimeNanos()
 
-    val landmarks = faces[0].map { lm -> floatArrayOf(lm.x(), lm.y(), lm.z()) }
+    var minX = 1f
+    var minY = 1f
+    var maxX = 0f
+    var maxY = 0f
+    val landmarks = faces[0].map { lm ->
+      val x = lm.x()
+      val y = lm.y()
+      if (x < minX) minX = x
+      if (y < minY) minY = y
+      if (x > maxX) maxX = x
+      if (y > maxY) maxY = y
+      floatArrayOf(x, y, lm.z())
+    }
+    if (maxX > minX && maxY > minY) {
+      lastFaceRoi = FaceRoi(
+        minX = max(0f, minX),
+        minY = max(0f, minY),
+        maxX = min(1f, maxX),
+        maxY = min(1f, maxY),
+      )
+    }
 
     val blendshapes = HashMap<String, Float>(64)
     val bsOpt = result.faceBlendshapes()

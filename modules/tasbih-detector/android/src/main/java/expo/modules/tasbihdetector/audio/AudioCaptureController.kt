@@ -74,14 +74,18 @@ class AudioCaptureController(
     val captureThread = Thread({
       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
       val buffer = ShortArray(CHUNK_SAMPLES)
+      var filled = 0
       try {
         audioRecord.startRecording()
         while (running) {
-          val read = audioRecord.read(buffer, 0, CHUNK_SAMPLES)
+          val read = audioRecord.read(buffer, filled, CHUNK_SAMPLES - filled)
           if (read > 0) {
-            val timestampNs = SystemClock.elapsedRealtimeNanos()
-            val chunk = if (read == CHUNK_SAMPLES) buffer.copyOf() else buffer.copyOf(read)
-            onChunk(chunk, timestampNs)
+            filled += read
+            if (filled >= CHUNK_SAMPLES) {
+              val timestampNs = SystemClock.elapsedRealtimeNanos()
+              onChunk(buffer.copyOf(), timestampNs)
+              filled = 0
+            }
           } else if (read < 0) {
             // Error reading audio; back off briefly.
             Thread.sleep(20)

@@ -10,6 +10,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -39,7 +40,6 @@ export default function CounterScreen() {
   const diagnostics = useTasbihStore((s) => s.diagnostics);
   const settings = useTasbihStore((s) => s.settings);
   const lastCountPulse = useTasbihStore((s) => s.lastCountPulse);
-  const error = useTasbihStore((s) => s.error);
   const startSession = useTasbihStore((s) => s.startSession);
   const stopSession = useTasbihStore((s) => s.stopSession);
   const setMode = useTasbihStore((s) => s.setMode);
@@ -48,8 +48,11 @@ export default function CounterScreen() {
   const resetToday = useTasbihStore((s) => s.resetToday);
   const refreshTodayCounts = useTasbihStore((s) => s.refreshTodayCounts);
 
+  const { height: windowHeight } = useWindowDimensions();
   const activeTasbih = tasbihs.find((t) => t.id === activeTasbihId) ?? null;
   const calibrated = parseTemplate(activeTasbih?.templateJson) != null;
+  const effectiveMode = calibrated ? mode : 'mic';
+  const counterSize = Math.max(210, Math.min(296, Math.round(windowHeight * 0.34)));
 
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [framingOpen, setFramingOpen] = useState(false);
@@ -169,7 +172,7 @@ export default function CounterScreen() {
       </View>
 
       <View style={styles.hero}>
-        <CounterDisplay count={todayCount} targetCount={target} size={296} />
+        <CounterDisplay count={todayCount} targetCount={target} size={counterSize} />
         <Animated.View style={[styles.pulse, { opacity: pulseOpacity }]} pointerEvents="none">
           <Text style={styles.pulseText}>{SOURCE_ICON[pulseSource] ?? '🎤'}</Text>
         </Animated.View>
@@ -177,19 +180,14 @@ export default function CounterScreen() {
         {activeTasbih?.arabicLabel ? (
           <Text style={styles.arabic}>{activeTasbih.arabicLabel}</Text>
         ) : null}
-        {error ? (
-          <Text style={styles.errorText} numberOfLines={2}>
-            {error}
-          </Text>
-        ) : null}
       </View>
 
       <View style={styles.statusWrap}>
         <StatusIndicator
           status={status}
-          mode={mode}
+          mode={effectiveMode}
           onCycleMode={() => {
-            const next = nextMode(mode);
+            const next = nextMode(effectiveMode);
             void setMode(next);
             Haptics.selectionAsync().catch(() => {});
           }}
@@ -197,26 +195,18 @@ export default function CounterScreen() {
       </View>
 
       <View style={styles.controls}>
-        {!calibrated ? (
-          <Pressable
-            style={[styles.bigButton, { backgroundColor: colors.accent }]}
-            onPress={() => activeTasbih && router.push(`/enroll/${activeTasbih.id}`)}>
-            <Text style={styles.bigButtonTextDark}>Calibrate this tasbih</Text>
-          </Pressable>
-        ) : (
-          <Pressable
-            style={[
-              styles.bigButton,
-              running
-                ? { backgroundColor: colors.surfaceAlt, borderColor: colors.accent, borderWidth: 1 }
-                : { backgroundColor: colors.accent },
-            ]}
-            onPress={handleToggleRunning}>
-            <Text style={[styles.bigButtonText, { color: running ? colors.accent : colors.onAccent }]}>
-              {running ? 'Pause' : 'Start'}
-            </Text>
-          </Pressable>
-        )}
+        <Pressable
+          style={[
+            styles.bigButton,
+            running
+              ? { backgroundColor: colors.surfaceAlt, borderColor: colors.accent, borderWidth: 1 }
+              : { backgroundColor: colors.accent },
+          ]}
+          onPress={handleToggleRunning}>
+          <Text style={[styles.bigButtonText, { color: running ? colors.accent : colors.onAccent }]}>
+            {running ? 'Pause' : calibrated ? 'Start' : 'Start (Voice)'}
+          </Text>
+        </Pressable>
         {!running ? (
           <View style={styles.secondaryRow}>
             <Pressable
@@ -243,11 +233,20 @@ export default function CounterScreen() {
               }}>
               <Text style={styles.secondaryText}>Reset</Text>
             </Pressable>
+            {!calibrated && activeTasbih ? (
+              <Pressable
+                style={[styles.secondaryBtn, styles.calibrateBtn]}
+                onPress={() => router.push(`/enroll/${activeTasbih.id}`)}>
+                <Text style={styles.calibrateBtnText}>Calibrate</Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : (
           <View style={styles.runningHint}>
             <Text style={styles.runningHintText}>
-              Hands-free counting active · speak or move lips
+              {calibrated
+                ? 'Hands-free counting active · speak or move lips'
+                : 'Voice counting active · recite aloud with a brief pause'}
             </Text>
           </View>
         )}
@@ -441,6 +440,15 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontWeight: '700',
     fontSize: 15,
+  },
+  calibrateBtn: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentDim,
+  },
+  calibrateBtnText: {
+    color: colors.accent,
+    fontWeight: '700',
+    fontSize: 14,
   },
   runningHint: {
     alignItems: 'center',

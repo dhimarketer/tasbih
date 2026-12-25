@@ -1,5 +1,5 @@
 import type { ComponentType } from 'react';
-import { Pressable, View, type StyleProp, type ViewStyle } from 'react-native';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
 
 let NativeFramingPreview: ComponentType<any> | null = null;
 try {
@@ -40,10 +40,5 @@ export function TasbihFramingPreviewView({
     );
   }
   const Native = NativeFramingPreview;
-  // NativeFramingPreview lives on Android only; props mirror FramingPreviewView.kt
-  return (
-    <Pressable style={style}>
-      <Native style={{ flex: 1 }} active={active} oval={oval} />
-    </Pressable>
-  );
+  return <Native style={style} active={active} oval={oval} />;
 }
