@@ -21,6 +21,7 @@ import expo.modules.tasbihdetector.camera.LipArtifactFilter
 import expo.modules.tasbihdetector.camera.LipLandmarkExtractor
 import expo.modules.tasbihdetector.camera.LipUtteranceCounter
 import expo.modules.tasbihdetector.feedback.MilestoneAnnouncer
+import expo.modules.tasbihdetector.matching.AutoPhraseMatcher
 import expo.modules.tasbihdetector.matching.FusionEngine
 import expo.modules.tasbihdetector.matching.FusionMatch
 import expo.modules.tasbihdetector.matching.FusionMode
@@ -62,6 +63,7 @@ class TasbihDetectorModule : Module() {
   private var lipMatcher: SubsequenceDtwMatcher? = null
   private var voiceCounter: VoiceUtteranceCounter? = null
   private var lipCounter: LipUtteranceCounter? = null
+  private var autoPhraseMatcher: AutoPhraseMatcher? = null
 
   // Audio DSP state (owned by audioDspExecutor)
   @Volatile
@@ -106,6 +108,10 @@ class TasbihDetectorModule : Module() {
   private var lastDiagEmitMs = 0L
   private var lastVetoReason: String? = null
   private var lastCameraError: String? = null
+  // Span of the most recent spoken utterance rejected by the auto phrase-pattern
+  // matcher, used to suppress a simultaneous lip count in uncalibrated AUTO.
+  private var lastPhraseMismatchStartNs = 0L
+  private var lastPhraseMismatchEndNs = 0L
 
   // ---- Enrollment state (owned by fusionExecutor) ----
   private var alignmentActive = false
@@ -383,6 +389,7 @@ class TasbihDetectorModule : Module() {
       fusionEngine = engine
       voiceCounter = VoiceUtteranceCounter(sensitivityStr)
       lipCounter = LipUtteranceCounter(sensitivityStr)
+      autoPhraseMatcher = AutoPhraseMatcher()
       audioMatcher = null
       lipMatcher = null
       lipExtractor = LipLandmarkExtractor()
@@ -394,6 +401,7 @@ class TasbihDetectorModule : Module() {
 
     voiceCounter = null
     lipCounter = null
+    autoPhraseMatcher = null
     val meanMotion = parsedTemplate.lipMeanMotion
     val engine = FusionEngine(
       mode = fusionModeFrom(modeStr),
@@ -463,6 +471,7 @@ class TasbihDetectorModule : Module() {
     lipMatcher = null
     voiceCounter = null
     lipCounter = null
+    autoPhraseMatcher = null
     fusionEngine = null
     lipExtractor = null
     artifactFilter = null
@@ -499,6 +508,8 @@ class TasbihDetectorModule : Module() {
     lastStatusKey = ""
     lastVetoReason = null
     lastCameraError = null
+    lastPhraseMismatchStartNs = 0L
+    lastPhraseMismatchEndNs = 0L
     lastVadProbNow = 0f
   }
 
@@ -558,7 +569,9 @@ class TasbihDetectorModule : Module() {
     ) == PackageManager.PERMISSION_GRANTED
     if (!hasMicPermission) return
 
-    val needEmbeddings = enrollmentActive || template != null
+    // Embeddings are now used both for calibrated templates and for automatic
+    // phrase-pattern learning in uncalibrated voice sessions.
+    val needEmbeddings = true
     val extractorId = if (enrollmentActive) "oww_v1" else template?.extractorId ?: "oww_v1"
     if (vadEngine == null || (needEmbeddings && featureExtractor == null) || highPassFilter == null) {
       onAudioDspSync {
@@ -689,24 +702,42 @@ class TasbihDetectorModule : Module() {
         updateEnrollmentWithVad(timestampNs, prob)
         maybeEmitEnrollmentLive()
       } else if (running && template == null) {
+        for (f in frames) {
+          audioFrameHistory.addLast(f)
+          while (audioFrameHistory.size > 300) audioFrameHistory.removeFirst()
+        }
         val counter = voiceCounter
         val engine = fusionEngine
         if (counter != null && engine != null) {
           val match = counter.onChunk(timestampNs, prob, rms)
           if (match != null) {
-            val (meanQv, maxMotion) = lipStatsForSpan(match.startNs, match.endNs)
-            val results = engine.onMatch(
-              FusionMatch(
-                modality = Modality.AUDIO,
-                startNs = match.startNs,
-                endNs = match.endNs,
-                confidence = match.confidence,
-                durationMs = match.durationMs,
-                meanVisualQuality = meanQv,
-                maxLipMotionRms = maxMotion,
+            val spanFrames = audioFrameHistory.filter { it.timestampNs in match.startNs..match.endNs }
+            val pattern = autoPhraseMatcher
+            val accepted = pattern?.evaluate(spanFrames) ?: true
+            if (pattern != null) {
+              lastAudioDist = if (pattern.lastDistance.isFinite()) pattern.lastDistance else 0f
+              if (pattern.isLearned) currentAudioThreshold = pattern.threshold
+            }
+            if (!accepted) {
+              lastVetoReason = pattern?.lastReason ?: "phrase_mismatch"
+              lastPhraseMismatchStartNs = match.startNs
+              lastPhraseMismatchEndNs = match.endNs
+            } else {
+              lastVetoReason = null
+              val (meanQv, maxMotion) = lipStatsForSpan(match.startNs, match.endNs)
+              val results = engine.onMatch(
+                FusionMatch(
+                  modality = Modality.AUDIO,
+                  startNs = match.startNs,
+                  endNs = match.endNs,
+                  confidence = match.confidence,
+                  durationMs = match.durationMs,
+                  meanVisualQuality = meanQv,
+                  maxLipMotionRms = maxMotion,
+                )
               )
-            )
-            handleFusionResults(results)
+              handleFusionResults(results)
+            }
           }
         }
       } else {
@@ -777,7 +808,7 @@ class TasbihDetectorModule : Module() {
     lastLuma = luma
     lastVisualQuality = q.quality
     lastPoseOk = q.poseOk
-    lastLipMotion = frame.lipMotionRms
+    lastLipMotion = maxOf(frame.lipMotionRms, frame.articulationActivity)
     lastLowLight = filter.lowLight(luma)
     lastFaceSeenNs = SystemClock.elapsedRealtimeNanos()
     lastCameraError = null
@@ -814,17 +845,27 @@ class TasbihDetectorModule : Module() {
               lastVetoReason = counter.lastVetoReason
             }
             if (match != null) {
-              lastLipDist = 0f
-              val results = engine.onMatch(
-                FusionMatch(
-                  modality = Modality.LIP,
-                  startNs = match.startNs,
-                  endNs = match.endNs,
-                  confidence = match.confidence,
-                  durationMs = match.durationMs,
+              val overlapsRejectedAudio =
+                lastPhraseMismatchEndNs > 0L &&
+                  match.startNs <= lastPhraseMismatchEndNs + 250_000_000L &&
+                  match.endNs >= lastPhraseMismatchStartNs - 250_000_000L
+              if (overlapsRejectedAudio) {
+                // Spoken phrase was rejected as a different tasbih pattern;
+                // do not count its simultaneous lip movement either.
+                lastVetoReason = "phrase_mismatch"
+              } else {
+                lastLipDist = 0f
+                val results = engine.onMatch(
+                  FusionMatch(
+                    modality = Modality.LIP,
+                    startNs = match.startNs,
+                    endNs = match.endNs,
+                    confidence = match.confidence,
+                    durationMs = match.durationMs,
+                  )
                 )
-              )
-              handleFusionResults(results)
+                handleFusionResults(results)
+              }
             }
           }
         }

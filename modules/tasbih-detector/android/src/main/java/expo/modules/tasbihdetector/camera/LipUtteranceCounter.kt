@@ -162,7 +162,10 @@ class LipUtteranceCounter(
     val durationMs = (endNs - startNs) / 1_000_000f + 40f
     val segFrames = ArrayList(frames)
     val segQualities = FloatArray(qualities.size) { qualities[it] }
-    val peak = peakMotion
+    // Peak energy must include articulationActivity (displacement from rest):
+    // slow silent mouthing can have a high displacement activity even when
+    // per-frame velocity (peakMotion) is modest.
+    val peak = max(peakMotion, peakActivity)
     val peakAct = peakActivity
 
     inUtterance = false
@@ -206,34 +209,34 @@ class LipUtteranceCounter(
 
   private fun paramsFor(sensitivity: String): Params = when (sensitivity) {
     "strict" -> Params(
-      onsetActivity = 0.026f,
-      offsetActivity = 0.013f,
-      onsetHoldMs = 110f,
-      offsetHoldMs = 260f,
-      minDurationMs = 280f,
-      maxDurationMs = 4500f,
-      minPeakMotion = 0.024f,
-      minVisualQuality = 0.45f,
-    )
-    "relaxed" -> Params(
-      onsetActivity = 0.011f,
-      offsetActivity = 0.006f,
-      onsetHoldMs = 50f,
-      offsetHoldMs = 170f,
-      minDurationMs = 150f,
-      maxDurationMs = 5000f,
-      minPeakMotion = 0.010f,
-      minVisualQuality = 0.30f,
-    )
-    else -> Params(
-      onsetActivity = 0.016f,
+      onsetActivity = 0.018f,
       offsetActivity = 0.009f,
-      onsetHoldMs = 70f,
-      offsetHoldMs = 210f,
-      minDurationMs = 200f,
+      onsetHoldMs = 90f,
+      offsetHoldMs = 230f,
+      minDurationMs = 220f,
       maxDurationMs = 4500f,
       minPeakMotion = 0.015f,
-      minVisualQuality = 0.38f,
+      minVisualQuality = 0.30f,
+    )
+    "relaxed" -> Params(
+      onsetActivity = 0.007f,
+      offsetActivity = 0.0035f,
+      onsetHoldMs = 40f,
+      offsetHoldMs = 160f,
+      minDurationMs = 110f,
+      maxDurationMs = 5000f,
+      minPeakMotion = 0.005f,
+      minVisualQuality = 0.15f,
+    )
+    else -> Params(
+      onsetActivity = 0.010f,
+      offsetActivity = 0.005f,
+      onsetHoldMs = 50f,
+      offsetHoldMs = 200f,
+      minDurationMs = 140f,
+      maxDurationMs = 4500f,
+      minPeakMotion = 0.008f,
+      minVisualQuality = 0.20f,
     )
   }
 }

@@ -245,10 +245,14 @@ export default function CounterScreen() {
           <View style={styles.runningHint}>
             <Text style={styles.runningHintText}>
               {effectiveMode === 'mic'
-                ? 'Voice counting active · recite aloud with a brief pause'
+                ? calibrated
+                  ? 'Voice counting active · recite aloud with a brief pause'
+                  : 'Voice counting · first 2 reps learn the phrase pattern'
                 : effectiveMode === 'lip'
                   ? 'Silent lip counting active · move lips with a brief pause'
-                  : 'Hands-free counting active · speak or move lips'}
+                  : calibrated
+                    ? 'Hands-free counting active · speak or move lips'
+                    : 'Auto counting · first 2 voice reps learn the phrase pattern'}
             </Text>
           </View>
         )}

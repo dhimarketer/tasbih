@@ -112,6 +112,8 @@ class HeadlessCameraController(
   private var thermalThrottled = false
   @Volatile
   private var lastFaceRoi: FaceRoi? = null
+  @Volatile
+  private var lastComputedLuma = 0f
   private val pendingMeta = ConcurrentHashMap<Long, FrameMeta>()
   private val mpTimestamp = AtomicLong(0)
   private val processedTimestamps = ArrayDeque<Long>()
@@ -348,6 +350,7 @@ class HeadlessCameraController(
 
     val rotation = imageProxy.imageInfo.rotationDegrees
     val luma = estimateLuma(packed, width, height, lastFaceRoi, rotation)
+    lastComputedLuma = luma
     val slot = bitmapSlot
     bitmapSlot = (bitmapSlot + 1) % bitmapRing.size
     val existing = bitmapRing[slot]
@@ -458,7 +461,9 @@ class HeadlessCameraController(
     val tsMs = result.timestampMs()
     val meta = pendingMeta.remove(tsMs)
     val timestampNs = meta?.timestampNs ?: SystemClock.elapsedRealtimeNanos()
-    val luma = meta?.luma ?: 0f
+    // Never fall back to luma=0 when metadata is briefly missing; that would
+    // zero-out visual quality and silently disable all lip detection frames.
+    val luma = meta?.luma ?: lastComputedLuma
 
     val faces = result.faceLandmarks()
     if (faces.isNullOrEmpty()) {

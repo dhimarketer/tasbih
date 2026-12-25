@@ -212,7 +212,11 @@ class LipLandmarkExtractor {
     val lipMotionRms = if (count > 0) sqrt(sqSum / count) else 0f
 
     // Update slow resting baseline only during low-motion idle frames.
-    if (lipMotionRms < 0.015f && articulationDev < 0.025f) {
+    // Do NOT gate on articulationDev: if the first frame captured an
+    // open/moving mouth, the baseline must still converge at rest, otherwise
+    // centered features stay permanently offset and lip activity never returns
+    // to the neutral threshold.
+    if (lipMotionRms < 0.015f) {
       val alpha = 0.02f
       for (j in 0 until 18) {
         restingMean[j] += alpha * (smoothed[j] - restingMean[j])

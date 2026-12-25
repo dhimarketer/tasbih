@@ -13,6 +13,12 @@ object TemplateBuilder {
     val motionRms: Float = 0f,
   )
 
+  data class AudioReference(
+    val template: Array<FloatArray>,
+    val thresholdBal: Float,
+    val selfDistance: Float,
+  )
+
   data class BuiltTemplate(
     val durationMs: Float,
     val audioFrameMs: Float,
@@ -105,6 +111,45 @@ object TemplateBuilder {
       selfDistanceAudio = selfAudio,
       selfDistanceLip = selfLip,
     )
+  }
+
+  /**
+   * Build a lightweight audio-only phrase reference for zero-calibration
+   * automatic pattern learning (no lip template required).
+   */
+  fun buildAudioReference(
+    reps: List<List<TimedVector>>,
+    frameMs: Float = 80f,
+  ): AudioReference? {
+    val valid = reps.filter { it.isNotEmpty() }
+    if (valid.isEmpty()) return null
+    val vectors = valid.map { rep -> rep.map { it.vector } }
+    val template = dba(vectors, normalizeL2 = true, iterations = if (vectors.size > 1) 2 else 1)
+    if (template.isEmpty()) return null
+    var sum = 0f
+    for (rep in vectors) sum += normalizedDtwDistance(template.toList(), rep)
+    val self = sum / vectors.size
+    val threshold = (0.12f + self * 1.25f).coerceIn(0.22f, 0.48f)
+    return AudioReference(template, threshold, self)
+  }
+
+  /**
+   * Full-sequence DTW average cosine distance normalized by alignment length
+   * (so comparing a phrase against a slightly faster/slower rendition is fair).
+   */
+  fun normalizedDtwDistance(template: List<FloatArray>, rep: List<FloatArray>): Float {
+    val m = template.size
+    val k = rep.size
+    if (m == 0 || k == 0) return 1f
+    val dp = Array(m + 1) { DoubleArray(k + 1) { Double.POSITIVE_INFINITY } }
+    dp[0][0] = 0.0
+    for (i in 1..m) {
+      for (j in 1..k) {
+        val d = cosDist(template[i - 1], rep[j - 1]).toDouble()
+        dp[i][j] = d + minOf(dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1])
+      }
+    }
+    return (dp[m][k] / ((m + k) * 0.5)).toFloat()
   }
 
   private fun median(values: List<Float>): Float {

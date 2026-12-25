@@ -218,7 +218,7 @@ Using verified MediaPipe 478-mesh indices:
   - Implements the same `AudioFeatureExtractor` interface using pure Kotlin: 25ms Hann window / 20ms hop → 512-pt Radix-2 FFT → adaptive minimum-statistics spectral subtraction → 26-band Mel (200–7000 Hz) → DCT → 13 MFCC + 13 $\Delta$ → 3s sliding-window CMVN → L2-normalized 26-dim vector.
 
 #### E. Uncalibrated Voice-Only Counter (`VoiceUtteranceCounter.kt`)
-When a tasbih has no stored template, `startSession` runs **mic-only** with `template = null`: no camera permission/access is requested and `OpenWakeWordEmbeddingExtractor` is not loaded. Instead, each 32 ms (512-sample) chunk after the 180 Hz HPF is classified by Silero VAD v5 + normalized RMS energy through `VoiceUtteranceCounter`:
+When a tasbih has no stored template, `template = null` still supports `Auto` / `Mic` / `Lips` (camera is only accessed in Auto/Lips). Each 32 ms (512-sample) chunk after the 180 Hz HPF is classified by Silero VAD v5 + normalized RMS energy through `VoiceUtteranceCounter`, and `OpenWakeWordEmbeddingExtractor` runs in parallel for automatic phrase-pattern learning (§4.2G):
 - **Hysteresis state machine**: an utterance starts when `vadProb >= onsetVad` and `rms >= 0.5 * minPeakRms` for `onsetChunks`; it ends after `vadProb < offsetVad` for `offsetChunks` of silence. Emit a match only if duration ∈ `[minDurationMs, maxDurationMs]` and `peakRms >= minPeakRms`.
 - **Monologue abort**: if an utterance exceeds `maxDurationMs` (4.5–5.0 s), abort it and stay disarmed until `offsetChunks` of silence, so radio/conversations are not sliced into counts.
 - **Sensitivity presets**:
@@ -232,16 +232,23 @@ When a tasbih has no stored template, `startSession` runs **mic-only** with `tem
 
 #### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
 When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
-- **Lip activity signal**: `LipLandmarkExtractor` emits `instantMotionRms` (per-frame velocity over the 6 primary articulators) and `articulationActivity = max(instantMotionRms, 0.45 * articulationDev)` where `articulationDev` is baseline-centered displacement RMS of 8 articulator dims (0,1,8,10,11,12,16,17). `lipMotionRms` is time-bounded to ~300 ms so 8–30 FPS cameras behave consistently.
+- **Lip activity signal**: `LipLandmarkExtractor` emits `instantMotionRms` (per-frame velocity over the 6 primary articulators) and `articulationActivity = max(instantMotionRms, 0.45 * articulationDev)` where `articulationDev` is baseline-centered displacement RMS of 8 articulator dims (0,1,8,10,11,12,16,17). `lipMotionRms` is time-bounded to ~300 ms so 8–30 FPS cameras behave consistently. The resting baseline converges whenever `lipMotionRms < 0.015` (never gated on displacement) so an initially offset baseline cannot permanently suppress activity.
 - **Time-based hysteresis segmentation**: onset when `articulationActivity >= onsetActivity` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based (`onsetHoldMs`, `offsetHoldMs`) rather than frame-count based.
-- **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
+- **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; peak energy includes `articulationActivity` so slow silent mouthing is not rejected as flat-line. Segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
 - **Sensitivity presets**:
   | Preset | onsetActivity | offsetActivity | onsetHoldMs | offsetHoldMs | minDurationMs | maxDurationMs | minPeakMotion | minVisualQuality |
   |---|---|---|---|---|---|---|---|---|
-  | `strict` | 0.026 | 0.013 | 110 | 260 | 280 | 4500 | 0.024 | 0.45 |
-  | `balanced` | 0.016 | 0.009 | 70 | 210 | 200 | 4500 | 0.015 | 0.38 |
-  | `relaxed` | 0.011 | 0.006 | 50 | 170 | 150 | 5000 | 0.010 | 0.30 |
-- **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`.
+  | `strict` | 0.018 | 0.009 | 90 | 230 | 220 | 4500 | 0.015 | 0.30 |
+  | `balanced` | 0.010 | 0.005 | 50 | 200 | 140 | 4500 | 0.008 | 0.20 |
+  | `relaxed` | 0.007 | 0.0035 | 40 | 160 | 110 | 5000 | 0.005 | 0.15 |
+- **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`. Camera luma falls back to the last computed frame value instead of `0f` when metadata is briefly missing, preventing visual-quality blackout.
+
+#### G. Zero-Calibration Auto Phrase Pattern Matcher (`AutoPhraseMatcher.kt`)
+Even without calibration, spoken tasbihs are verified against the phrase pattern the user is reciting:
+- The first **2** voice utterances of a session are accepted and stored as openWakeWord embedding references; `TemplateBuilder.buildAudioReference` builds a DBA-averaged audio template with threshold `clamp(0.12 + selfDistance * 1.25, 0.22, 0.48)`.
+- Later utterances must pass a duration ratio check (`0.45×–2.0×` template frames) and `normalizedDtwDistance <= threshold`; otherwise they are ignored with `lastVetoReason = "phrase_mismatch"` / `"phrase_duration"` (e.g. reciting *Astaghfirullah* while the learned phrase is *SubhanAllah*).
+- In uncalibrated `AUTO`, a lip match overlapping a rejected spoken utterance within ±250 ms is also suppressed so a wrong phrase cannot bypass the check through lip counting.
+- The UI running hint tells the user: *"first 2 reps learn the phrase pattern"*. Pause/Start starts a fresh learning session.
 
 ---
 
@@ -617,6 +624,7 @@ tasbih/
 │               │       ├── matching/
 │               │       │   ├── SubsequenceDtwMatcher.kt
 │               │       │   ├── TemplateBuilder.kt
+│               │       │   ├── AutoPhraseMatcher.kt
 │               │       │   ├── TemplateSerializer.kt
 │               │       │   └── FusionEngine.kt
 │               │       └── feedback/
@@ -629,7 +637,8 @@ tasbih/
 │                   ├── TemplateBuilderTest.kt
 │                   ├── FusionEngineTest.kt
 │                   ├── VoiceUtteranceCounterTest.kt
-│                   └── LipUtteranceCounterTest.kt
+│                   ├── LipUtteranceCounterTest.kt
+│                   └── AutoPhraseMatcherTest.kt
 ├── src/
 │   ├── app/
 │   │   ├── _layout.tsx
@@ -763,9 +772,9 @@ Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD en
 
 ---
 
-## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.3) & Further Development Roadmap
+## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.4) & Further Development Roadmap
 
-### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.3`
+### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.4`
 
 An on-device review after `0.1.0` / `0.1.1` / `0.1.2` identified the following real-world issues — all of which have been implemented through `0.1.3` (do **not** revert these changes). Pure-Kotlin components (`VoiceUtteranceCounter`, `LipUtteranceCounter`, `LipLandmarkExtractor`, `SubsequenceDtwMatcher`, `TemplateBuilder`) have unit-test coverage; camera, module lifecycle, and UI fixes are verified by build/typecheck and the on-device checklist rather than automated tests.
 
@@ -782,6 +791,7 @@ An on-device review after `0.1.0` / `0.1.1` / `0.1.2` identified the following r
 | **Alignment modal, TTS mute, VAD reset & UI polish** | `FramingCheckModal` never auto-closed at 0s and could leak camera if closed during permission prompt; first-time TTS init could outlast the initial audio mute window; `SileroVadEngine` never reset state after >10s silence; `AudioCaptureController` passed partial reads `<512`; duplicated non-dismissible error banner; `DiagnosticOverlay` overlapped Start/Pause; hardcoded 320px chart / 296px ring. | Fixed all of the above (`FramingCheckModal.tsx`, `MilestoneAnnouncer.kt`, `FusionEngine.kt`, `SileroVadEngine.kt`, `AudioCaptureController.kt`, `_layout.tsx`, `DiagnosticOverlay.tsx`, `history.tsx`, `index.tsx`). |
 | **Calibration-free lip-sync & Auto-Fusion (`0.1.3`)** | Uncalibrated tasbihs were forced into mic-only mode, so users could not use silent lip-sync or Auto-Fusion without completing a calibration session first. | Added `LipUtteranceCounter.kt` (time-based, FPS-independent lip articulation burst detector with `LipArtifactFilter` yawn/smile/quality vetoes) + time-bounded `lipMotionRms` / `instantMotionRms` / `articulationActivity` in `LipLandmarkExtractor.kt`. Uncalibrated sessions now support `Auto`, `Mic`, and `Lips` out of the box with zero double-counting and still-lips anti-radio veto (`TasbihDetectorModule.kt`, `useTasbihStore.ts`, `index.tsx`, `tasbihs.tsx` `"Ready"` badge). |
 | **Short-phrase enrollment failure & low-FPS lip DTW rejection (`0.1.3`)** | Short phrases like *SubhanAllah* failed enrollment with `"Repetition too short"` (`duration < 350 ms`, `audioSlice < 4`, `lipSlice < 8` on ~10–15 FPS Android cameras), and `SubsequenceDtwMatcher` computed `spanMs = spanFrames * 40f` (hardcoded 25 FPS), rejecting valid lip matches on slower cameras. | Lowered enrollment to **3 reps**, 1.0 s align lock (`lumaScore >= 0.5`), 120 ms minimum rep duration, `>= 2` audio & `>= 2` lip frames, and `45%/32%` VAD hysteresis; updated `TemplateBuilder.kt` to measure actual `lipFrameMs` from timestamps and `SubsequenceDtwMatcher.kt` to compute `spanMs` from actual elapsed timestamps (`0.50×–1.75×` bounds). |
+| **Silent lip detection too strict / audio pattern mismatch (`0.1.4`)** | Lips Only/Auto missed real subtle mouthing: `articulationActivity` could trigger onset while peak energy only used velocity, the resting baseline could fail to converge when first frame was offset, camera luma fell back to `0f` on missing metadata, and lip thresholds were tuned too conservatively. Uncalibrated voice counted any VAD speech burst without verifying phrase identity. | Lowered `LipUtteranceCounter` activity/quality thresholds, included `articulationActivity` in peak energy, fixed baseline convergence (`lipMotionRms < 0.015`), added luma fallback, and surfaced `lipMotionRms` activity + lip veto reason in diagnostics. Added `AutoPhraseMatcher.kt`: first 2 uncalibrated voice reps learn a DBA audio reference, later utterances must match within threshold/duration (`phrase_mismatch` / `phrase_duration` veto), and overlapping lip counts are suppressed for rejected audio phrases in AUTO. |
 
 ---
 

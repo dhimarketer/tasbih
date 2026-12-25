@@ -2,7 +2,7 @@
   "expo": {
     "name": "Tasbih",
     "slug": "tasbih",
-    "version": "0.1.3",
+    "version": "0.1.4",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "tasbih",
@@ -10,7 +10,7 @@
     "backgroundColor": "#000000",
     "android": {
       "package": "com.local.tasbih",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#000000",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
