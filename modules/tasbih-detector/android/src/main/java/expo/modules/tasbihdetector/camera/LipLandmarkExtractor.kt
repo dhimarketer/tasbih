@@ -25,14 +25,18 @@ class LipLandmarkExtractor {
     val smile: Float,
     val lipMotionRms: Float,
     val blendshapes: Map<String, Float>,
+    val instantMotionRms: Float = lipMotionRms,
+    val articulationActivity: Float = lipMotionRms,
   )
+
+  private data class TimedDelta(val timestampNs: Long, val deltas: FloatArray)
 
   private val rawHistory = ArrayDeque<FloatArray>(3)
   private val restingMean = FloatArray(18)
   private var hasRestingMean = false
   private var prevCentered = FloatArray(18)
   private var hasPrevCentered = false
-  private val deltaHistory = ArrayDeque<FloatArray>(8)
+  private val deltaHistory = ArrayDeque<TimedDelta>(8)
 
   fun reset() {
     rawHistory.clear()
@@ -176,12 +180,31 @@ class LipLandmarkExtractor {
     prevCentered = centered.copyOf()
     hasPrevCentered = true
 
-    deltaHistory.addLast(deltas.copyOf())
+    var instSq = 0f
+    for (v in deltas) instSq += v * v
+    val instantMotionRms = sqrt(instSq / deltas.size)
+
+    // Displacement of primary speech articulators from resting baseline.
+    val artIndices = intArrayOf(0, 1, 8, 10, 11, 12, 16, 17)
+    var artSq = 0f
+    for (idx in artIndices) {
+      val v = centered[idx]
+      artSq += v * v
+    }
+    val articulationDev = sqrt(artSq / artIndices.size)
+    val articulationActivity = max(instantMotionRms, 0.45f * articulationDev)
+
+    // Time-bounded (~300 ms) sliding window so lipMotionRms behaves consistently
+    // across 10 FPS and 25 FPS Android devices.
+    deltaHistory.addLast(TimedDelta(timestampNs, deltas.copyOf()))
     while (deltaHistory.size > 8) deltaHistory.removeFirst()
+    while (deltaHistory.size > 2 && timestampNs - deltaHistory.first().timestampNs > 300_000_000L) {
+      deltaHistory.removeFirst()
+    }
     var sqSum = 0f
     var count = 0
-    for (d in deltaHistory) {
-      for (v in d) {
+    for (entry in deltaHistory) {
+      for (v in entry.deltas) {
         sqSum += v * v
         count++
       }
@@ -189,7 +212,7 @@ class LipLandmarkExtractor {
     val lipMotionRms = if (count > 0) sqrt(sqSum / count) else 0f
 
     // Update slow resting baseline only during low-motion idle frames.
-    if (lipMotionRms < 0.015f) {
+    if (lipMotionRms < 0.015f && articulationDev < 0.025f) {
       val alpha = 0.02f
       for (j in 0 until 18) {
         restingMean[j] += alpha * (smoothed[j] - restingMean[j])
@@ -208,6 +231,8 @@ class LipLandmarkExtractor {
       smile = smile,
       lipMotionRms = lipMotionRms,
       blendshapes = blendshapes,
+      instantMotionRms = instantMotionRms,
+      articulationActivity = articulationActivity,
     )
   }
 

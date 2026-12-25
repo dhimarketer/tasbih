@@ -51,7 +51,7 @@ export default function CounterScreen() {
   const { height: windowHeight } = useWindowDimensions();
   const activeTasbih = tasbihs.find((t) => t.id === activeTasbihId) ?? null;
   const calibrated = parseTemplate(activeTasbih?.templateJson) != null;
-  const effectiveMode = calibrated ? mode : 'mic';
+  const effectiveMode = mode;
   const counterSize = Math.max(210, Math.min(296, Math.round(windowHeight * 0.34)));
 
   const [selectorOpen, setSelectorOpen] = useState(false);
@@ -204,7 +204,7 @@ export default function CounterScreen() {
           ]}
           onPress={handleToggleRunning}>
           <Text style={[styles.bigButtonText, { color: running ? colors.accent : colors.onAccent }]}>
-            {running ? 'Pause' : calibrated ? 'Start' : 'Start (Voice)'}
+            {running ? 'Pause' : !calibrated && effectiveMode === 'mic' ? 'Start (Voice)' : 'Start'}
           </Text>
         </Pressable>
         {!running ? (
@@ -244,9 +244,11 @@ export default function CounterScreen() {
         ) : (
           <View style={styles.runningHint}>
             <Text style={styles.runningHintText}>
-              {calibrated
-                ? 'Hands-free counting active · speak or move lips'
-                : 'Voice counting active · recite aloud with a brief pause'}
+              {effectiveMode === 'mic'
+                ? 'Voice counting active · recite aloud with a brief pause'
+                : effectiveMode === 'lip'
+                  ? 'Silent lip counting active · move lips with a brief pause'
+                  : 'Hands-free counting active · speak or move lips'}
             </Text>
           </View>
         )}

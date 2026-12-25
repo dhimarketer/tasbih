@@ -55,11 +55,19 @@ object TemplateBuilder {
     val audioThreshold = (selfAudio * 1.65f).coerceIn(0.18f, 0.52f)
     val lipThreshold = (selfLip * 1.65f).coerceIn(0.14f, 0.45f)
 
+    val measuredLipPeriods = lipReps.mapNotNull { rep ->
+      if (rep.size > 1) {
+        val dt = ((rep.last().timestampNs - rep.first().timestampNs) / 1_000_000.0).toFloat()
+        if (dt > 0f) (dt / (rep.size - 1)).coerceIn(25f, 160f) else null
+      } else null
+    }
+    val effectiveLipFrameMs = if (measuredLipPeriods.isNotEmpty()) median(measuredLipPeriods) else lipFrameMs
+
     val lipDurations = lipReps.map { rep ->
       if (rep.size > 1) {
-        ((rep.last().timestampNs - rep.first().timestampNs) / 1_000_000.0).toFloat() + lipFrameMs
+        ((rep.last().timestampNs - rep.first().timestampNs) / 1_000_000.0).toFloat() + effectiveLipFrameMs
       } else {
-        lipFrameMs
+        effectiveLipFrameMs
       }
     }
     val audioDurations = audioReps.map { rep ->
@@ -84,7 +92,7 @@ object TemplateBuilder {
     return BuiltTemplate(
       durationMs = durationMs,
       audioFrameMs = audioFrameMs,
-      lipFrameMs = lipFrameMs,
+      lipFrameMs = effectiveLipFrameMs,
       audioDim = audioT.firstOrNull()?.size ?: 0,
       lipDim = lipT.firstOrNull()?.size ?: 0,
       audioTemplate = audioT,

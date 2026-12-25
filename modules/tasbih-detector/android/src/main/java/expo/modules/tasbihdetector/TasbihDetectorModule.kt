@@ -19,6 +19,7 @@ import expo.modules.tasbihdetector.audio.VoiceUtteranceCounter
 import expo.modules.tasbihdetector.camera.HeadlessCameraController
 import expo.modules.tasbihdetector.camera.LipArtifactFilter
 import expo.modules.tasbihdetector.camera.LipLandmarkExtractor
+import expo.modules.tasbihdetector.camera.LipUtteranceCounter
 import expo.modules.tasbihdetector.feedback.MilestoneAnnouncer
 import expo.modules.tasbihdetector.matching.FusionEngine
 import expo.modules.tasbihdetector.matching.FusionMatch
@@ -60,6 +61,7 @@ class TasbihDetectorModule : Module() {
   private var audioMatcher: SubsequenceDtwMatcher? = null
   private var lipMatcher: SubsequenceDtwMatcher? = null
   private var voiceCounter: VoiceUtteranceCounter? = null
+  private var lipCounter: LipUtteranceCounter? = null
 
   // Audio DSP state (owned by audioDspExecutor)
   @Volatile
@@ -125,6 +127,7 @@ class TasbihDetectorModule : Module() {
   private var enrollVoiceRunCount = 0
   private var enrollActiveRep = false
   private var enrollRepStartNs = 0L
+  private var enrollLastSpeechNs = 0L
   private var enrollSilenceRunCount = 0
   private var lastEnrollProgressEmitMs = 0L
   private var lastVadProbNow = 0f
@@ -151,11 +154,15 @@ class TasbihDetectorModule : Module() {
         lastPoseOk = false
         lastLuma = luma
         lastLowLight = artifactFilter?.lowLight(luma) ?: false
+        if (lastFaceSeenNs > 0L && timestampNs - lastFaceSeenNs > 500_000_000L) {
+          lipCounter?.reset()
+        }
         if (enrollmentActive) {
           enrollLipsReady = false
           enrollAlignReadySinceNs = 0L
         }
         maybeEmitStatus()
+        maybeEmitDiagnostic()
       }
     }
 
@@ -220,7 +227,14 @@ class TasbihDetectorModule : Module() {
 
     AsyncFunction("setMode") { mode: String ->
       onFusionSync {
-        modeStr = if (running && template == null) "mic" else normalizeMode(mode)
+        val newMode = normalizeMode(mode)
+        if (newMode != modeStr) {
+          voiceCounter?.reset()
+          lipCounter?.reset()
+          audioMatcher?.resetState()
+          lipMatcher?.resetState()
+        }
+        modeStr = newMode
         fusionEngine?.setMode(fusionModeFrom(modeStr))
         if (running) {
           syncPipelinesForMode()
@@ -345,8 +359,8 @@ class TasbihDetectorModule : Module() {
     tasbihId = options["tasbihId"] as? String ?: ""
     val parsedTemplate = parseTemplate(options["template"])
     template = parsedTemplate
-    // Uncalibrated sessions run voice-only (mic) without requiring camera or enrollment.
-    modeStr = if (parsedTemplate == null) "mic" else normalizeMode(options["mode"] as? String ?: "auto")
+    // Both calibrated and uncalibrated sessions support auto / mic / lip modes.
+    modeStr = normalizeMode(options["mode"] as? String ?: "auto")
     sensitivityStr = (options["sensitivity"] as? String ?: "balanced").let {
       if (it == "strict" || it == "relaxed") it else "balanced"
     }
@@ -358,24 +372,28 @@ class TasbihDetectorModule : Module() {
     VolumeKeyDispatcher.activeSession = true
 
     if (parsedTemplate == null) {
+      // Uncalibrated mode: generic VAD/RMS voice counter + generic lip-motion
+      // burst counter work immediately without any enrollment session.
       val engine = FusionEngine(
-        mode = FusionMode.MIC_ONLY,
-        durationMs = 550f,
+        mode = fusionModeFrom(modeStr),
+        durationMs = 650f,
         templateMeanMotion = 0f,
         clockNs = { SystemClock.elapsedRealtimeNanos() },
       )
       fusionEngine = engine
       voiceCounter = VoiceUtteranceCounter(sensitivityStr)
+      lipCounter = LipUtteranceCounter(sensitivityStr)
       audioMatcher = null
       lipMatcher = null
-      lipExtractor = null
-      artifactFilter = null
+      lipExtractor = LipLandmarkExtractor()
+      artifactFilter = LipArtifactFilter()
       syncPipelinesForMode()
       emitStatusNow()
       return
     }
 
     voiceCounter = null
+    lipCounter = null
     val meanMotion = parsedTemplate.lipMeanMotion
     val engine = FusionEngine(
       mode = fusionModeFrom(modeStr),
@@ -444,6 +462,7 @@ class TasbihDetectorModule : Module() {
     audioMatcher = null
     lipMatcher = null
     voiceCounter = null
+    lipCounter = null
     fusionEngine = null
     lipExtractor = null
     artifactFilter = null
@@ -496,6 +515,7 @@ class TasbihDetectorModule : Module() {
 
   private fun applyThresholds() {
     voiceCounter?.setSensitivity(sensitivityStr)
+    lipCounter?.setSensitivity(sensitivityStr)
     val mult = when (sensitivityStr) {
       "strict" -> 0.82f
       "relaxed" -> 1.18f
@@ -674,6 +694,7 @@ class TasbihDetectorModule : Module() {
         if (counter != null && engine != null) {
           val match = counter.onChunk(timestampNs, prob, rms)
           if (match != null) {
+            val (meanQv, maxMotion) = lipStatsForSpan(match.startNs, match.endNs)
             val results = engine.onMatch(
               FusionMatch(
                 modality = Modality.AUDIO,
@@ -681,6 +702,8 @@ class TasbihDetectorModule : Module() {
                 endNs = match.endNs,
                 confidence = match.confidence,
                 durationMs = match.durationMs,
+                meanVisualQuality = meanQv,
+                maxLipMotionRms = maxMotion,
               )
             )
             handleFusionResults(results)
@@ -707,13 +730,7 @@ class TasbihDetectorModule : Module() {
     val engine = fusionEngine ?: return
     val tpl = template ?: return
 
-    val lipSamples = lipHistory.filter { it.timestampNs in candidate.startNs..candidate.endNs }
-    val meanQv = if (lipSamples.isNotEmpty()) {
-      var sum = 0f
-      for (s in lipSamples) sum += s.quality
-      sum / lipSamples.size
-    } else 0f
-    val maxMotion = lipSamples.maxOfOrNull { it.frame.lipMotionRms } ?: 0f
+    val (meanQv, maxMotion) = lipStatsForSpan(candidate.startNs, candidate.endNs)
 
     val results = engine.onMatch(
       FusionMatch(
@@ -727,6 +744,17 @@ class TasbihDetectorModule : Module() {
       )
     )
     handleFusionResults(results)
+  }
+
+  private fun lipStatsForSpan(startNs: Long, endNs: Long): Pair<Float, Float> {
+    val lipSamples = lipHistory.filter { it.timestampNs in startNs..endNs }
+    val meanQv = if (lipSamples.isNotEmpty()) {
+      var sum = 0f
+      for (s in lipSamples) sum += s.quality
+      sum / lipSamples.size
+    } else 0f
+    val maxMotion = lipSamples.maxOfOrNull { max(it.frame.lipMotionRms, it.frame.instantMotionRms) } ?: 0f
+    return meanQv to maxMotion
   }
 
   // --------------------------------------------------------- camera path
@@ -767,6 +795,44 @@ class TasbihDetectorModule : Module() {
     if (!running) return
     lipHistory.addLast(LipSample(timestampNs, frame, q.quality))
     while (lipHistory.size > 500) lipHistory.removeFirst()
+
+    // Uncalibrated sessions count generic mouth-articulation bursts (no template needed).
+    if (template == null) {
+      if (!q.poseOk) {
+        if (awayStartNs == 0L) awayStartNs = timestampNs
+        if (timestampNs - awayStartNs > 500_000_000L) {
+          lipCounter?.reset()
+        }
+      } else {
+        awayStartNs = 0L
+        if (modeStr != "mic") {
+          val counter = lipCounter
+          val engine = fusionEngine
+          if (counter != null && engine != null) {
+            val match = counter.onFrame(frame, q.quality, filter)
+            if (counter.lastVetoReason != null) {
+              lastVetoReason = counter.lastVetoReason
+            }
+            if (match != null) {
+              lastLipDist = 0f
+              val results = engine.onMatch(
+                FusionMatch(
+                  modality = Modality.LIP,
+                  startNs = match.startNs,
+                  endNs = match.endNs,
+                  confidence = match.confidence,
+                  durationMs = match.durationMs,
+                )
+              )
+              handleFusionResults(results)
+            }
+          }
+        }
+      }
+      maybeEmitStatus()
+      maybeEmitDiagnostic()
+      return
+    }
 
     if (!q.poseOk) {
       if (awayStartNs == 0L) awayStartNs = timestampNs
@@ -858,6 +924,7 @@ class TasbihDetectorModule : Module() {
     enrollAlignReadySinceNs = 0L
     enrollActiveRep = false
     enrollVoiceRunCount = 0
+    enrollLastSpeechNs = 0L
     enrollSilenceRunCount = 0
     lastEnrollErrorMessage = null
     lastEnrollErrorUntilMs = 0L
@@ -892,7 +959,7 @@ class TasbihDetectorModule : Module() {
     enrollBufferedLip.addLast(EnrollLipSample(timestampNs, frame.features.copyOf(), frame.lipMotionRms))
     while (enrollBufferedLip.size > 500) enrollBufferedLip.removeFirst() // ~20 s at 25 fps
 
-    val lumaOk = lumaScore >= 0.8f
+    val lumaOk = lumaScore >= 0.5f
     val nowLipsReady = poseOk && lumaOk
     if (nowLipsReady != enrollLipsReady) {
       enrollLipsReady = nowLipsReady
@@ -902,7 +969,7 @@ class TasbihDetectorModule : Module() {
     if (!enrollmentRecording) {
       if (nowLipsReady) {
         if (enrollAlignReadySinceNs == 0L) enrollAlignReadySinceNs = timestampNs
-        if (timestampNs - enrollAlignReadySinceNs >= 1_500_000_000L) {
+        if (timestampNs - enrollAlignReadySinceNs >= 1_000_000_000L) {
           enrollmentRecording = true
           emitEnrollmentProgress("recording")
         }
@@ -920,12 +987,13 @@ class TasbihDetectorModule : Module() {
     if (!enrollmentActive || !enrollmentRecording) return
 
     if (!enrollActiveRep) {
-      if (prob >= 0.55f) {
+      if (prob >= 0.45f) {
         if (enrollVoiceRunCount == 0) enrollVoiceRunStartNs = timestampNs
         enrollVoiceRunCount++
-        if (enrollVoiceRunCount >= 3) { // >= 96 ms
+        if (enrollVoiceRunCount >= 2) { // >= 64 ms
           enrollActiveRep = true
-          enrollRepStartNs = enrollVoiceRunStartNs - 160_000_000L // 160 ms lead-in
+          enrollRepStartNs = enrollVoiceRunStartNs - 120_000_000L // 120 ms lead-in
+          enrollLastSpeechNs = timestampNs
           enrollSilenceRunCount = 0
           enrollVoiceRunCount = 0
         }
@@ -933,11 +1001,11 @@ class TasbihDetectorModule : Module() {
         enrollVoiceRunCount = 0
       }
     } else {
-      if (prob < 0.30f) {
+      if (prob < 0.32f) {
         enrollSilenceRunCount++
-        if (enrollSilenceRunCount >= 10) { // >= 320 ms
+        if (enrollSilenceRunCount >= 8) { // >= 256 ms
           // End near the end of speech + 120 ms tail.
-          val repEndNs = timestampNs - 200_000_000L
+          val repEndNs = minOf(timestampNs, enrollLastSpeechNs + 120_000_000L)
           finishEnrollmentRep(enrollRepStartNs, repEndNs)
           enrollActiveRep = false
           enrollSilenceRunCount = 0
@@ -945,6 +1013,7 @@ class TasbihDetectorModule : Module() {
         }
       } else {
         enrollSilenceRunCount = 0
+        enrollLastSpeechNs = timestampNs
         if (timestampNs - enrollRepStartNs > 6_000_000_000L) {
           enrollActiveRep = false
           enrollVoiceRunCount = 0
@@ -956,7 +1025,7 @@ class TasbihDetectorModule : Module() {
 
   private fun finishEnrollmentRep(startNs: Long, endNs: Long) {
     val durationMs = (endNs - startNs) / 1_000_000.0
-    if (durationMs < 350.0) return // cough/click rejected silently
+    if (durationMs < 120.0) return // cough/click rejected silently
     if (durationMs > 6000.0) {
       emitEnrollmentProgress("recording", errorMessage = "Repetition too long — pause between reps")
       return
@@ -969,8 +1038,12 @@ class TasbihDetectorModule : Module() {
       .filter { it.timestampNs in startNs..endNs }
       .map { TemplateBuilder.TimedVector(it.timestampNs, it.features.copyOf(), it.motionRms) }
 
-    if (audioSlice.size < 4 || lipSlice.size < 8) {
-      emitEnrollmentProgress("recording", errorMessage = "Repetition too short — try again")
+    if (audioSlice.size < 2) {
+      emitEnrollmentProgress("recording", errorMessage = "Recitation too short — speak a little longer and try again")
+      return
+    }
+    if (lipSlice.size < 2) {
+      emitEnrollmentProgress("recording", errorMessage = "Keep your face in the oval while reciting — try again")
       return
     }
 

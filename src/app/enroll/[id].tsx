@@ -16,7 +16,7 @@ import { useTasbihStore } from '@/store/useTasbihStore';
 import { TasbihFramingPreviewView } from '../../../modules/tasbih-detector';
 import type { SensitivityPreset } from '../../../modules/tasbih-detector';
 
-const TARGET_REPS = 4;
+const TARGET_REPS = 3;
 
 export default function EnrollScreen() {
   const router = useRouter();
@@ -177,8 +177,8 @@ export default function EnrollScreen() {
           <View style={styles.section}>
             <Text style={styles.stepTitle}>Step 2 · Recite {targetReps} times</Text>
             <Text style={styles.helper}>
-              Say your tasbih aloud at a natural pace and pause briefly (~0.5s) between
-              each repetition.
+              Say your tasbih aloud naturally and pause briefly between each repetition.
+              Short phrases like SubhanAllah only need a moment — no rush.
             </Text>
 
             <View style={styles.circlesRow}>
@@ -243,7 +243,7 @@ export default function EnrollScreen() {
           <View style={styles.buildingWrap}>
             <ActivityIndicator size="large" color={colors.accent} />
             <Text style={styles.stepTitle}>Building your personal template…</Text>
-            <Text style={styles.helper}>Aligning all 4 repetitions on-device.</Text>
+            <Text style={styles.helper}>Aligning all {targetReps} repetitions on-device.</Text>
           </View>
         )}
 

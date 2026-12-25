@@ -13,10 +13,10 @@ A **100% offline, on-device Android mobile app** that counts repeated daily tasb
 - **Phrase profile**: Primarily short phrases (**1–2 seconds**, e.g. *SubhanAllah*, *Alhamdulillah*, *Allahu Akbar*, *Astaghfirullah*, *SubhanAllahi wa bihamdihi*), often recited back-to-back continuously with little or no pause.
 - **Profiles & tracking**: Multiple saved tasbih profiles, optional per-tasbih targets (`33`, `100`, or custom), persistent daily counts, streaks, and session logs in SQLite.
 - **Detection modes**: **Auto-Fusion** default for calibrated tasbihs (microphone + front camera active simultaneously; seamlessly counts audible OR silent recitations with **zero double-counting**), plus one-tap manual override (`Auto` / `Mic Only` / `Lips Only`).
-- **Uncalibrated voice-only mode**: Works out of the box without camera access or calibration for any saved tasbih. `Start (Voice)` runs mic-only VAD + HPF RMS utterance counting; enrolling a 4-rep template unlocks calibrated Auto-Fusion / Lips Only.
+- **Uncalibrated mode**: Works out of the box without calibration for any saved tasbih. `Auto`, `Mic Only`, and `Lips Only` use generic voice VAD/RMS and lip-motion burst counters immediately; optional 3-rep enrollment unlocks phrase-specific DTW matching.
 - **Headless camera & privacy**: Front camera focuses strictly on lip articulation using headless frame analysis (**no live video preview is rendered during counting**; preview exists *only* during enrollment and an optional 5-second alignment check). Raw video frames and raw audio are **never saved to disk** or transmitted off-device.
 - **Driving UX**: True AMOLED-black (`#000000`) screen, massive high-contrast tabular counter, small color-coded **lips-detected status dot**, and subtle chime or voice callout on milestones (`33`, `100`, target reached).
-- **Calibration**: Optional quick guided **4-repetition enrollment (~15 seconds)** recited aloud while facing the camera, capturing synchronized audio and lip templates in a single pass.
+- **Calibration**: Optional quick guided **3-repetition enrollment (~10 seconds)** recited aloud while facing the camera, capturing synchronized audio and lip templates in a single pass. Short 1–2 syllable phrases are accepted (120 ms minimum rep, ≥2 audio frames, ≥2 lip frames).
 - **Platform & build conventions**: Matches existing sibling mobile apps (`quranbyheart`, `taxilogs`, `fitapp`) — **Expo (~58) + React Native (0.88) + TypeScript (~6.0) + `expo-router` + `expo-sqlite`**, prebuilt `android/`, custom local **Kotlin Expo Native Module** (`modules/tasbih-detector`), and local `./build.sh` building sideloadable Android APKs into `dist/`.
 
 ### 1.3 Explicit Non-Goals (Do Not Build)
@@ -227,8 +227,21 @@ When a tasbih has no stored template, `startSession` runs **mic-only** with `tem
   | `strict` | 0.65 | 0.30 | 3 (96 ms) | 8 (256 ms) | 340 | 4500 | 0.015 |
   | `balanced` | 0.50 | 0.30 | 3 (96 ms) | 6 (192 ms) | 240 | 4500 | 0.008 |
   | `relaxed` | 0.38 | 0.25 | 2 (64 ms) | 5 (160 ms) | 180 | 5000 | 0.004 |
-- **Fusion**: matches are passed to `FusionEngine` in `MIC_ONLY` mode (`durationMs = 550f`, `templateMeanMotion = 0f`); `FusionEngine.muteAudioFor(...)` still suppresses self-chimes/TTS.
+- **Fusion**: matches are passed to `FusionEngine` (`durationMs = 650f`, `templateMeanMotion = 0f`); `FusionEngine.muteAudioFor(...)` still suppresses self-chimes/TTS.
 - **Requires a brief pause** (`offsetChunks`) between repetitions; continuous zero-pause splitting without calibration is roadmap item §12.2 #4.
+
+#### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
+When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
+- **Lip activity signal**: `LipLandmarkExtractor` emits `instantMotionRms` (per-frame velocity over the 6 primary articulators) and `articulationActivity = max(instantMotionRms, 0.45 * articulationDev)` where `articulationDev` is baseline-centered displacement RMS of 8 articulator dims (0,1,8,10,11,12,16,17). `lipMotionRms` is time-bounded to ~300 ms so 8–30 FPS cameras behave consistently.
+- **Time-based hysteresis segmentation**: onset when `articulationActivity >= onsetActivity` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based (`onsetHoldMs`, `offsetHoldMs`) rather than frame-count based.
+- **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
+- **Sensitivity presets**:
+  | Preset | onsetActivity | offsetActivity | onsetHoldMs | offsetHoldMs | minDurationMs | maxDurationMs | minPeakMotion | minVisualQuality |
+  |---|---|---|---|---|---|---|---|---|
+  | `strict` | 0.026 | 0.013 | 110 | 260 | 280 | 4500 | 0.024 | 0.45 |
+  | `balanced` | 0.016 | 0.009 | 70 | 210 | 200 | 4500 | 0.015 | 0.38 |
+  | `relaxed` | 0.011 | 0.006 | 50 | 170 | 150 | 5000 | 0.010 | 0.30 |
+- **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`.
 
 ---
 
@@ -268,22 +281,22 @@ A candidate `MatchEvent(modality, startNs, endNs, distance, confidence, duration
 
 ---
 
-### 4.4 Guided 4-Rep Enrollment & DBA Template Builder (`matching/TemplateBuilder.kt`)
+### 4.4 Guided 3-Rep Enrollment & DBA Template Builder (`matching/TemplateBuilder.kt`)
 
 1. **Capture**: During enrollment, BOTH `AudioCaptureController` and `HeadlessCameraController` (plus `FramingPreviewView`) run simultaneously on the shared monotonic clock.
 2. **Automatic Rep Segmentation**:
-   - Prompt user: *"Recite your tasbih aloud 4 times at a natural pace, pausing briefly (~0.5s) between each."*
-   - Segment each repetition using Silero VAD hysteresis:
-     - Rep starts when `vadProb >= 0.55f` for `>= 96 ms` (prepend `160 ms` lead-in for initial plosives/lip-prep!).
-     - Rep ends when `vadProb < 0.30f` for `>= 320 ms` (append `120 ms` tail for final lip closure!).
-     - Reject segments `< 350 ms` (cough/click) or `> 6000 ms` (ask user to pause slightly between reps).
-   - Slice BOTH the audio embedding sequence `A_k` and the exact timestamp-aligned lip feature sequence `V_k` for each rep $k \in \{1..4\}$.
-   - Emit `onEnrollmentProgress(repsCaptured = k, targetReps = 4, lastDurationMs)` after each rep; support `redoLastRep()` if the user sneezed/stumbled.
+   - Prompt user: *"Recite your tasbih aloud 3 times at a natural pace, pausing briefly between each. Short phrases only need a moment."*
+   - Lock recording after 1.0 s of valid face/light (`lumaScore >= 0.5f`), then segment each repetition using Silero VAD hysteresis:
+     - Rep starts when `vadProb >= 0.45f` for `>= 64 ms` (prepend `120 ms` lead-in for initial plosives/lip-prep!).
+     - Rep ends when `vadProb < 0.32f` for `>= 256 ms` (end at `lastSpeechNs + 120 ms` tail for final lip closure!).
+     - Reject segments `< 120 ms` silently (cough/click) or `> 6000 ms` (ask user to pause slightly between reps).
+   - Slice BOTH the audio embedding sequence `A_k` and the exact timestamp-aligned lip feature sequence `V_k` for each rep $k \in \{1..3\}$. Accept a rep when `audioSlice.size >= 2` and `lipSlice.size >= 2` (short phrases like *SubhanAllah* count with a few frames).
+   - Emit `onEnrollmentProgress(repsCaptured = k, targetReps = 3, lastDurationMs)` after each rep; support `redoLastRep()` if the user sneezed/stumbled.
 3. **Canonical Template Construction via DTW Barycenter Averaging (DBA)**:
    - Choose the rep with median length as initial barycenter $T^{(0)}$ (length $M$).
-   - Run **3 iterations of DBA**: DTW-align every rep $k \in \{1..4\}$ to $T^{(r)}$, average all aligned vectors at each template index $i$, re-normalize (L2 for audio embeddings).
+   - Run **3 iterations of DBA**: DTW-align every rep $k \in \{1..3\}$ to $T^{(r)}$, average all aligned vectors at each template index $i$, re-normalize (L2 for audio embeddings).
    - Compute per-frame consistency weight $w[i] = \text{clamp}(1 / (0.15 + \text{std}_k(i)), 0.5, 2.0)$ normalized to mean `1.0` (automatically prioritizes the most repeatable syllables/lip movements!).
-   - Compute median duration $L_0$, mean lip motion energy `templateMeanMotion`, and **intra-enrollment self-distance** $d_{\text{self}} = \text{mean}_{k=1..4}\text{DTW}(R_k, T)$.
+   - Compute median duration $L_0$, mean lip motion energy `templateMeanMotion`, and **intra-enrollment self-distance** $d_{\text{self}} = \text{mean}_{k=1..3}\text{DTW}(R_k, T)$.
 4. **Auto-Calibrated Personal Thresholds**:
    - Base balanced thresholds:
      - $\theta_{a,\text{bal}} = \text{clamp}(d_{\text{self},a} \times 1.65, \; 0.18, \; 0.52)$
@@ -520,7 +533,7 @@ Every `+1` count (or `-1` undo) executes an **immediate SQLite transaction** upd
    - Fleeting source pulse: Small icon (`🎤` / `👄` / `🎤+👄`) fades in for `600 ms` on each count, then disappears.
    - Status row (zero video preview!):
      - **Lips Status Dot** (`10px` circle + 1-word label: `Lips Ready` / `Dim Light` / `Turned` / `No Face` / `Mic Only`).
-     - **Mode pill**: Cycles `Auto` → `Mic` → `Lips` for calibrated tasbihs; uncalibrated tasbihs are locked to `Mic` and prompt calibration when other modes are tapped.
+     - **Mode pill**: Cycles `Auto` → `Mic` → `Lips` for both calibrated and uncalibrated tasbihs (uncalibrated modes use generic VAD/RMS + lip-burst counters).
    - Bottom controls: Giant full-width **Start / Pause** button (`64px` height, haptic feedback) that is always available — uncalibrated tasbihs label it **`Start (Voice)`** and show a secondary **`Calibrate`** button beside `-1` / `Reset` when paused. `-1` / `Reset` are shown cleanly when paused (or `-1` via Volume Down while driving if enabled).
    - Keep screen awake (`useKeepAwake()` from `expo-keep-awake`) while running; optional auto-dim after 30s (renders an extra dark overlay keeping the counter readable at ~30% luminance; tap anywhere to brighten).
    - Optional **Night-Assist Glow** toggle: thin soft-white `12px` low-glare top bezel glow (~12% opacity) *only* when user enables it and `lowLight` triggers.
@@ -532,7 +545,7 @@ Every `+1` count (or `-1` undo) executes an **immediate SQLite transaction** upd
 
 3. **Guided Enrollment Screen (`src/app/enroll/[id].tsx`)**
    - Step 1 (**Align**, 2s): Mounts `TasbihFramingPreviewView` inside a centered oval with live `"Lips Ready ✓"` badge.
-   - Step 2 (**Record 4 Reps**, ~12s): Shows 4 large progress circles (`1 / 4 → 4 / 4`), real-time mic+lip activity bar, and a `Redo Last` button. Automatically transitions when rep 4 finishes.
+   - Step 2 (**Record 3 Reps**, ~8s): Shows 3 large progress circles (`1 / 3 → 3 / 3`), real-time mic+lip activity bar, and a `Redo Last` button. Automatically transitions when rep 3 finishes. Calibration is optional — short phrases already work out of the box without enrollment.
    - Step 3 (**Quick Verification**, optional/skippable): Runs the newly built template live — *"Say it once out loud, then once silently with your lips!"* — with live `Strict` / `Balanced` / `Relaxed` segmented control and `Save & Drive` button.
 
 4. **History Tab (`src/app/(tabs)/history.tsx`)**
@@ -591,7 +604,8 @@ tasbih/
 │               │       ├── camera/
 │               │       │   ├── HeadlessCameraController.kt
 │               │       │   ├── LipLandmarkExtractor.kt
-│               │       │   └── LipArtifactFilter.kt
+│               │       │   ├── LipArtifactFilter.kt
+│               │       │   └── LipUtteranceCounter.kt
 │               │       ├── audio/
 │               │       │   ├── AudioCaptureController.kt
 │               │       │   ├── BiquadHighPassFilter.kt
@@ -614,7 +628,8 @@ tasbih/
 │                   ├── SubsequenceDtwMatcherTest.kt
 │                   ├── TemplateBuilderTest.kt
 │                   ├── FusionEngineTest.kt
-│                   └── VoiceUtteranceCounterTest.kt
+│                   ├── VoiceUtteranceCounterTest.kt
+│                   └── LipUtteranceCounterTest.kt
 ├── src/
 │   ├── app/
 │   │   ├── _layout.tsx
@@ -728,7 +743,7 @@ Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD en
 5. **Anti-radio veto test (`Auto`)**: Play someone else's speech / radio loud near phone while keeping driver lips still facing camera → `0` false counts (`lastVetoReason = veto_still_lips`).
 6. **Self-chime immunity**: Reach `33` with Voice/TTS milestone enabled → app announces `"33"` and does **not** jump to `34`.
 7. **Low-light & thermal check**: Cover front camera / dim room → status dot turns amber (`Dim Light`), audio continues counting; run 20-minute session → check device temperature & memory stability.
-8. **Uncalibrated voice-only startup**: On a fresh/uncalibrated tasbih, confirm `Start (Voice)` is available immediately without camera permission or calibration, counts aloud recitations with brief pauses, and shows a secondary `Calibrate` button when paused.
+8. **Uncalibrated zero-calibration startup**: On a fresh/uncalibrated tasbih, confirm `Auto` / `Mic Only` / `Lips Only` all work immediately without calibration (audible voice via VAD/RMS, silent lips via motion bursts, and fused `audio+lip` counts with no double-counting), and that optional Calibrate accepts short phrases in 3 reps.
 9. **Align / Calibrate preview & regression checks**: Tapping **Align** shows a live mirrored front-camera oval with status updates and auto-closes after 5 s; **Calibrate** advances after the 1.5 s lock, captures 4 reps, completes Step 3, and calibrating a **2nd** tasbih starts from a clean state; switching modes mid-session requests any missing permission; calibrating during an active session properly closes the prior SQLite session (`ended_at` set).
 
 ---

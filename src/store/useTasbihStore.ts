@@ -361,14 +361,14 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
     const template = parseTemplate(tasbih.templateJson);
     const calibrated = template != null;
 
-    // Uncalibrated tasbihs run in voice-only (mic) mode without requiring camera or calibration.
-    const desiredMode: DetectorMode = calibrated ? (state.mode ?? state.settings.defaultMode) : 'mic';
+    // Both calibrated and uncalibrated tasbihs support auto / mic / lip modes.
+    const desiredMode: DetectorMode = state.mode ?? state.settings.defaultMode;
     const perms = await ensureDetectorPermissions(desiredMode);
     if (!perms.granted) {
       set({ error: perms.error ?? 'Permissions are required.' });
       return false;
     }
-    const effectiveMode: DetectorMode = calibrated ? perms.effectiveMode : 'mic';
+    const effectiveMode: DetectorMode = perms.effectiveMode;
     const effectiveSensitivity = (
       calibrated && tasbih.sensitivity !== 'balanced'
         ? tasbih.sensitivity
@@ -443,15 +443,6 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
 
   setMode: async (mode) => {
     const state = get();
-    const tasbih = state.tasbihs.find((t) => t.id === state.activeTasbihId);
-    const calibrated = parseTemplate(tasbih?.templateJson) != null;
-    if (!calibrated && mode !== 'mic') {
-      set({
-        mode: 'mic',
-        error: 'Voice-only mode active. Calibrate this tasbih to enable lip tracking.',
-      });
-      return;
-    }
 
     let targetMode = mode;
     if (state.running) {
@@ -588,7 +579,7 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
     }
   },
 
-  startEnrollment: async (tasbihId, targetReps = 4) => {
+  startEnrollment: async (tasbihId, targetReps = 3) => {
     try {
       const prevSessionId = get().sessionId;
       await TasbihDetector.stopSession().catch(() => {});

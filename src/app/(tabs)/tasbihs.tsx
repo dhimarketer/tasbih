@@ -199,9 +199,9 @@ export default function TasbihsScreen() {
                     {t.targetCount != null ? `Target ${t.targetCount}` : 'Open'}
                   </Text>
                 </View>
-                <View style={[styles.calBadge, calibrated ? styles.calBadgeOk : styles.calBadgeWarn]}>
-                  <Text style={[styles.calBadgeText, { color: calibrated ? colors.accent : colors.warning }]}>
-                    {calibrated ? 'Calibrated' : 'Uncalibrated'}
+                <View style={[styles.calBadge, calibrated ? styles.calBadgeOk : styles.targetPill]}>
+                  <Text style={[styles.calBadgeText, { color: calibrated ? colors.accent : colors.muted }]}>
+                    {calibrated ? 'Custom Profile' : 'Ready'}
                   </Text>
                 </View>
                 {isActive ? (

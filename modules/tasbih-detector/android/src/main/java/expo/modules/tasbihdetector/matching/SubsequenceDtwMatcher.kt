@@ -211,8 +211,10 @@ class SubsequenceDtwMatcher(
 
     val startIdx = if (startFrame[endIdx] >= 0) startFrame[endIdx] else t
     val spanFrames = t - startIdx + 1
-    val spanMs = spanFrames * framePeriodMs
-    val durationInBounds = spanMs >= 0.60f * baseDurationMs && spanMs <= 1.60f * baseDurationMs
+    val startNs = timestampAt(startIdx)
+    val elapsedMs = ((timestampNs - startNs) / 1_000_000.0).toFloat()
+    val spanMs = if (elapsedMs > 0f) elapsedMs + framePeriodMs else spanFrames * framePeriodMs
+    val durationInBounds = spanMs >= 0.50f * baseDurationMs && spanMs <= 1.75f * baseDurationMs
 
     var emitted: MatchCandidate? = null
 
@@ -226,7 +228,6 @@ class SubsequenceDtwMatcher(
 
     // Step 2: update pending valley with this frame if it qualifies.
     if (d.isFinite() && d <= threshold && durationInBounds) {
-      val startNs = timestampAt(startIdx)
       val currentPending = pending
       if (currentPending == null || d <= currentPending.bestD) {
         pending = Pending(
@@ -276,12 +277,14 @@ class SubsequenceDtwMatcher(
     lastEmittedEndNs = p.endNs
     lastReason = null
     val conf = (1.0f - (p.bestD / (threshold * 1.25f))).coerceIn(0f, 1f)
+    val actualDurMs = ((p.endNs - p.startNs) / 1_000_000.0).toFloat()
+    val durationMs = if (actualDurMs > 0f) actualDurMs + framePeriodMs else p.spanFrames * framePeriodMs
     return MatchCandidate(
       startNs = p.startNs,
       endNs = p.endNs,
       distance = p.bestD,
       confidence = conf,
-      durationMs = p.spanFrames * framePeriodMs,
+      durationMs = durationMs,
       spanFrames = p.spanFrames,
       startFrameIndex = p.startFrameIndex,
       endFrameIndex = p.endFrameIndex,
