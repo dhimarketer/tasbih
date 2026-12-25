@@ -252,12 +252,12 @@ export default function CounterScreen() {
               {effectiveMode === 'mic'
                 ? calibrated
                   ? 'Voice counting active · recite aloud with a brief pause'
-                  : 'Voice counting · first 2 reps learn the phrase pattern'
+                  : 'Voice counting · first 3 reps learn the phrase pattern'
                 : effectiveMode === 'lip'
                   ? 'Silent lip counting active · move lips with a brief pause'
                   : calibrated
                     ? 'Hands-free counting active · speak or move lips'
-                    : 'Auto counting · first 2 voice reps learn the phrase pattern'}
+                    : 'Auto counting · first 3 voice reps learn the phrase pattern'}
             </Text>
           </View>
         )}

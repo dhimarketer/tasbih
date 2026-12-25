@@ -724,7 +724,8 @@ class TasbihDetectorModule : Module() {
               lastVetoReason = pattern?.lastReason ?: "phrase_mismatch"
               // Only suppress an overlapping lip count for clearly loud spoken
               // phrases; soft whispers / cabin noise must not kill real lips.
-              val loudRejectedSpeech = match.confidence >= 0.75f && match.peakRms >= 0.04f
+              val loudRejectedSpeech = match.confidence >= 0.60f &&
+                (match.peakRms >= 0.012f || match.durationMs >= 300f)
               if (loudRejectedSpeech) {
                 lastPhraseMismatchStartNs = match.startNs
                 lastPhraseMismatchEndNs = match.endNs

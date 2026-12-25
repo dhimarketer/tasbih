@@ -41,15 +41,17 @@ class AutoPhraseMatcherTest {
   }
 
   @Test
-  fun learnsFromFirstTwoRepsThenAcceptsSamePhrase() {
+  fun learnsFromFirstThreeRepsThenAcceptsSamePhrase() {
     val matcher = AutoPhraseMatcher()
     assertTrue(matcher.evaluate(phraseFrames(0.0, 10, 0)))
     assertFalse(matcher.isLearned)
     assertTrue(matcher.evaluate(phraseFrames(0.0, 11, 2000, jitter = 0.02)))
+    assertFalse(matcher.isLearned)
+    assertTrue(matcher.evaluate(phraseFrames(0.0, 10, 4000, jitter = 0.015)))
     assertTrue(matcher.isLearned)
 
     // Slightly time-warped same phrase should still pass.
-    assertTrue(matcher.evaluate(phraseFrames(0.0, 9, 4000, jitter = 0.015)))
+    assertTrue(matcher.evaluate(phraseFrames(0.0, 9, 6000, jitter = 0.015)))
     assertEquals(null, matcher.lastReason)
   }
 
@@ -58,10 +60,13 @@ class AutoPhraseMatcherTest {
     val matcher = AutoPhraseMatcher()
     assertTrue(matcher.evaluate(phraseFrames(0.0, 10, 0)))
     assertTrue(matcher.evaluate(phraseFrames(0.0, 10, 2000)))
+    assertTrue(matcher.evaluate(phraseFrames(0.0, 10, 4000)))
     assertTrue(matcher.isLearned)
 
-    // Different spectral pattern (e.g. Astaghfirullah vs SubhanAllah).
-    assertFalse(matcher.evaluate(phraseFrames(6.0, 10, 4000)))
+    // Different spectral patterns (e.g. Astaghfirullah vs SubhanAllah).
+    assertFalse(matcher.evaluate(phraseFrames(6.0, 10, 6000)))
+    assertEquals("phrase_mismatch", matcher.lastReason)
+    assertFalse(matcher.evaluate(phraseFrames(2.5, 10, 8000)))
     assertEquals("phrase_mismatch", matcher.lastReason)
   }
 
@@ -70,18 +75,21 @@ class AutoPhraseMatcherTest {
     val matcher = AutoPhraseMatcher()
     assertTrue(matcher.evaluate(phraseFrames(0.0, 12, 0)))
     assertTrue(matcher.evaluate(phraseFrames(0.0, 12, 2000)))
+    assertTrue(matcher.evaluate(phraseFrames(0.0, 12, 4000)))
     assertTrue(matcher.isLearned)
 
-    assertFalse(matcher.evaluate(phraseFrames(0.0, 4, 4000)))
+    assertFalse(matcher.evaluate(phraseFrames(0.0, 4, 6000)))
     assertEquals("phrase_duration", matcher.lastReason)
   }
 
   @Test
   fun doesNotBlockWhenEmbeddingsTooFew() {
     val matcher = AutoPhraseMatcher()
-    // Only one frame (e.g. phrase started immediately after Start before mel
+    // Too few frames (e.g. phrase started immediately after Start before mel
     // window warmed up) must pass and must not poison the reference template.
     assertTrue(matcher.evaluate(phraseFrames(0.0, 1, 0)))
+    assertFalse(matcher.isLearned)
+    assertTrue(matcher.evaluate(phraseFrames(0.0, 1, 2000)))
     assertFalse(matcher.isLearned)
   }
 }

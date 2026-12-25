@@ -182,9 +182,9 @@ class LipUtteranceCounterTest {
     val strictMatches = ArrayList<LipUtteranceCounter.LipUtteranceMatch>()
     val relaxedMatches = ArrayList<LipUtteranceCounter.LipUtteranceMatch>()
 
-    strictMatches += feed(strict, 0, 12, motion = 0.013f)
+    strictMatches += feed(strict, 0, 12, motion = 0.022f)
     strictMatches += feed(strict, 12, 8, motion = 0.001f)
-    relaxedMatches += feed(relaxed, 0, 12, motion = 0.013f)
+    relaxedMatches += feed(relaxed, 0, 12, motion = 0.022f)
     relaxedMatches += feed(relaxed, 12, 8, motion = 0.001f)
 
     assertEquals(0, strictMatches.size)

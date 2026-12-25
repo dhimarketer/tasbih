@@ -129,7 +129,10 @@ object TemplateBuilder {
     var sum = 0f
     for (rep in vectors) sum += normalizedDtwDistance(template.toList(), rep)
     val self = sum / vectors.size
-    val threshold = (0.12f + self * 1.25f).coerceIn(0.22f, 0.48f)
+    // Tight phrase-identity threshold: same phrase with natural variation
+    // passes, but different tasbihs / unrelated words (even similar rhythm)
+    // are rejected.
+    val threshold = (0.10f + self * 1.0f).coerceIn(0.16f, 0.32f)
     return AudioReference(template, threshold, self)
   }
 

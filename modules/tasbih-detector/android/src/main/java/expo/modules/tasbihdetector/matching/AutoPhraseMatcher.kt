@@ -17,7 +17,7 @@ import expo.modules.tasbihdetector.audio.AudioFeatureFrame
  */
 class AutoPhraseMatcher(
   private val frameMs: Float = 80f,
-  private val referenceReps: Int = 2,
+  private val referenceReps: Int = 3,
 ) {
   var isLearned: Boolean = false
     private set
@@ -73,7 +73,7 @@ class AutoPhraseMatcher(
     }
 
     val ratio = valid.size.toFloat() / templateFrames.coerceAtLeast(1)
-    if (ratio < 0.45f || ratio > 2.0f) {
+    if (ratio < 0.65f || ratio > 1.55f) {
       lastDistance = Float.NaN
       lastReason = "phrase_duration"
       return false

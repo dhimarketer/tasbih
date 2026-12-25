@@ -233,24 +233,24 @@ When a tasbih has no stored template, `template = null` still supports `Auto` / 
 #### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
 When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
 - **Lip-only activity signal (v0.1.7)**: `LipLandmarkExtractor` uses a focused 9-channel lip/speech set (`0 marInner, 1 marOuter, 4 LAR, 8 jawOpen ×0.75, 10 mouthFunnel, 11 mouthPucker, 12 mouthPress, 16 mouthLowerDown, 17 mouthUpperUp`) with **top-3 mean** of abs time-normalized deltas (`instantMotionRms`) and abs baseline-centered displacement. A single low-lag 2-frame `[0.30, 0.70]` raw smoothing is applied (no second EMA); `articulationActivity = max(lipVelocity, 0.70 * lipTop3Displacement)`. `lipMotionRms` is a time-bounded ~300 ms RMS of `lipVelocity`. Resting baseline uses time-normalized `alpha = 1 - exp(-dt/tau)` (400 ms warmup over first 1.5 s of low-velocity idle frames, then 3000 ms drift while idle) and is frozen by `setSpeechActive(...)` during active utterances. Head pose uses proper rotation decomposition (`atan2(-r20, √(r00²+r10²))`, `atan2(r21, r22)`) with relaxed yaw 48° / pitch 42° limits. Camera analysis prefers `640×480`, confidence `0.45/0.35/0.35`, and `lumaScore = ((luma - 0.04) / 0.14)`.
-- **Additive noise floor**: a rolling ~2.5 s window of strictly idle samples (`!inUtterance && !aborted && activity < effectiveOnset`) yields a 25th-percentile resting floor; effective onset = `max(onsetActivity, floor + onsetMargin)`, effective offset = `max(offsetActivity, floor + offsetMargin)`, effective min peak = `max(minPeakMotion, floor + peakMargin)`. Balanced margins = `0.008 / 0.004 / 0.010`; relaxed ≈0.65×, strict ≈1.4×.
+- **Additive noise floor**: a rolling ~2.5 s window of strictly idle samples (`!inUtterance && !aborted && activity < effectiveOnset`) yields a 25th-percentile resting floor; effective onset = `max(onsetActivity, floor + onsetMargin)`, effective offset = `max(offsetActivity, floor + offsetMargin)`, effective min peak = `max(minPeakMotion, floor + peakMargin)`. Tightened v0.1.8 balanced margins = `0.012 / 0.006 / 0.016`; relaxed ≈0.67×, strict ≈1.4×.
 - **Time-based hysteresis + closure valley splitter**: onset when `articulationActivity >= effectiveOnset` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based. While active and elapsed ≥420 ms, an 80 ms+ lip closure valley (`activity <= 1.25 * effectiveOffset` or `|features[0]| <= 0.015`) followed by rising activity finalizes and emits the completed repetition and starts the next one, so back-to-back silent recitations with 100–120 ms closures count 5-for-5 instead of merging into `long_speech`.
 - **Calibrated sessions too**: generic lip-burst counting is also used when a template exists, so silent lip reading does not silently fail on stale/mismatched lip templates. In uncalibrated AUTO, a rejected spoken phrase suppresses overlapping lip counts only when it was loud speech (`confidence >= 0.75 && peakRms >= 0.04`), never for soft whispers/noise.
 - **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; peak energy includes `articulationActivity` so slow silent mouthing is not rejected as flat-line. Segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
 - **Sensitivity presets**:
   | Preset | onsetActivity | offsetActivity | onsetHoldMs | offsetHoldMs | minDurationMs | maxDurationMs | minPeakMotion | minVisualQuality |
   |---|---|---|---|---|---|---|---|---|
-  | `strict` | 0.021 | 0.0112 | 90 | 170 | 220 | 4500 | 0.014 | 0.25 |
-  | `balanced` | 0.015 | 0.008 | 50 | 130 | 140 | 4500 | 0.010 | 0.12 |
-  | `relaxed` | 0.00975 | 0.0052 | 40 | 100 | 110 | 5000 | 0.0065 | 0.08 |
+  | `strict` | 0.036 | 0.017 | 90 | 190 | 300 | 3000 | 0.026 | 0.30 |
+  | `balanced` | 0.026 | 0.012 | 60 | 150 | 220 | 3000 | 0.018 | 0.20 |
+  | `relaxed` | 0.018 | 0.008 | 40 | 120 | 160 | 4000 | 0.012 | 0.12 |
 - **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`. Camera luma falls back to the last computed frame value instead of `0f` when metadata is briefly missing, preventing visual-quality blackout.
 
 #### G. Zero-Calibration Auto Phrase Pattern Matcher (`AutoPhraseMatcher.kt`)
 Even without calibration, spoken tasbihs are verified against the phrase pattern the user is reciting:
-- The first **2** voice utterances of a session are accepted and stored as openWakeWord embedding references; `TemplateBuilder.buildAudioReference` builds a DBA-averaged audio template with threshold `clamp(0.12 + selfDistance * 1.25, 0.22, 0.48)`.
-- Later utterances must pass a duration ratio check (`0.45×–2.0×` template frames) and `normalizedDtwDistance <= threshold`; otherwise they are ignored with `lastVetoReason = "phrase_mismatch"` / `"phrase_duration"` (e.g. reciting *Astaghfirullah* while the learned phrase is *SubhanAllah*).
-- In uncalibrated `AUTO`, a lip match overlapping a rejected spoken utterance within ±250 ms is also suppressed so a wrong phrase cannot bypass the check through lip counting.
-- The UI running hint tells the user: *"first 2 reps learn the phrase pattern"*. Pause/Start starts a fresh learning session.
+- The first **3** voice utterances of a session are accepted and stored as openWakeWord embedding references; `TemplateBuilder.buildAudioReference` builds a DBA-averaged audio template with tightened threshold `clamp(0.10 + selfDistance * 1.0, 0.16, 0.32)`.
+- Later utterances must pass a tightened duration ratio check (`0.65×–1.55×` template frames) and `normalizedDtwDistance <= threshold`; otherwise they are ignored with `lastVetoReason = "phrase_mismatch"` / `"phrase_duration"` (e.g. reciting *Astaghfirullah* while the learned phrase is *SubhanAllah*).
+- In uncalibrated `AUTO`, a lip match overlapping a rejected voiced utterance within ±250 ms is suppressed when `confidence >= 0.60` and (`peakRms >= 0.012` or `duration >= 300 ms`), so unrelated spoken words cannot bypass the phrase check through lip counting.
+- The UI running hint tells the user: *"first 3 reps learn the phrase pattern"*. Pause/Start starts a fresh learning session.
 
 ---
 
