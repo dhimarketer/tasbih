@@ -105,7 +105,7 @@ class LipArtifactFilter(
     return VisualQuality(q, true, yawDeg, pitchDeg, lumaScore)
   }
 
-  fun lumaScore(luma: Float): Float = ((luma - 0.08f) / 0.14f).coerceIn(0f, 1f)
+  fun lumaScore(luma: Float): Float = ((luma - 0.04f) / 0.14f).coerceIn(0f, 1f)
 
   fun lowLight(luma: Float): Boolean = luma < 28f / 255f
 

@@ -139,6 +139,43 @@ class LipUtteranceCounterTest {
   }
 
   @Test
+  fun countsFiveBackToBackSilentRepsWithShortClosures() {
+    val counter = LipUtteranceCounter("balanced")
+    var t = 0
+    val matches = ArrayList<LipUtteranceCounter.LipUtteranceMatch>()
+    repeat(5) {
+      // ~600 ms phrase (15 frames) + 120 ms lip closure (3 frames)
+      matches += feed(counter, t, 15, motion = 0.05f); t += 15
+      matches += feed(counter, t, 3, motion = 0.001f); t += 3
+    }
+    // Final offset hold to finalize the 5th repetition.
+    matches += feed(counter, t, 4, motion = 0.001f)
+    assertEquals("Expected 5 back-to-back counts", 5, matches.size)
+  }
+
+  @Test
+  fun countsSubtleMovementAboveRestingJitterFloor() {
+    val counter = LipUtteranceCounter("balanced")
+    var t = 0
+    val matches = ArrayList<LipUtteranceCounter.LipUtteranceMatch>()
+    // Resting jitter floor ~0.010, subtle mouth articulation peak 0.030.
+    matches += feed(counter, t, 12, motion = 0.010f); t += 12
+    matches += feed(counter, t, 15, motion = 0.030f); t += 15
+    matches += feed(counter, t, 10, motion = 0.010f)
+    assertEquals(1, matches.size)
+  }
+
+  @Test
+  fun ignoresWeakFlatNoiseWithoutRealArticulation() {
+    val counter = LipUtteranceCounter("balanced")
+    var t = 0
+    val matches = ArrayList<LipUtteranceCounter.LipUtteranceMatch>()
+    matches += feed(counter, t, 40, motion = 0.008f); t += 40
+    matches += feed(counter, t, 10, motion = 0.001f)
+    assertEquals(0, matches.size)
+  }
+
+  @Test
   fun relaxedCountsSubtleWhisperMovementThatStrictRejects() {
     val strict = LipUtteranceCounter("strict")
     val relaxed = LipUtteranceCounter("relaxed")

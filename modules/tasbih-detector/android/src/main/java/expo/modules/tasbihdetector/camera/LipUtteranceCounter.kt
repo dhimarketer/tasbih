@@ -1,16 +1,18 @@
 package expo.modules.tasbihdetector.camera
 
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
  * Zero-calibration, FPS-independent silent lip-sync repetition counter.
  *
  * Detects spoken or silently mouthed tasbih repetitions directly from
- * MediaPipe FaceLandmarker lip articulation activity (instantaneous velocity
- * plus baseline-centered articulator displacement) without needing any prior
- * calibration session. Uses time-based hysteresis windows so it works reliably
- * across 8–30 FPS Android front cameras, and runs [LipArtifactFilter] on every
- * completed segment to reject yawns, smiles, flat-lines, and low-quality frames.
+ * lip-only articulation activity (top-3 mean of focused lip/speech channels,
+ * time-normalized velocity + baseline displacement) without needing any prior
+ * calibration session. Time-based hysteresis windows, an additive resting
+ * noise floor, and a lip-closure valley splitter handle back-to-back short
+ * phrases across 8–30 FPS Android front cameras. Completed segments pass
+ * [LipArtifactFilter] yawn/smile/quality vetoes.
  */
 class LipUtteranceCounter(
   sensitivity: String = "balanced",
@@ -24,7 +26,10 @@ class LipUtteranceCounter(
 
   private data class Params(
     val onsetActivity: Float,
+    val onsetMargin: Float,
     val offsetActivity: Float,
+    val offsetMargin: Float,
+    val peakMargin: Float,
     val onsetHoldMs: Float,
     val offsetHoldMs: Float,
     val minDurationMs: Float,
@@ -44,18 +49,24 @@ class LipUtteranceCounter(
   private var peakMotion = 0f
   private var peakActivity = 0f
 
-  private val frames = ArrayList<LipLandmarkExtractor.LipFeatureFrame>(64)
-  private val qualities = ArrayList<Float>(64)
+  private val frames = ArrayList<LipLandmarkExtractor.LipFeatureFrame>(240)
+  private val qualities = ArrayList<Float>(240)
 
-  // Rolling ~2.5 s window of raw articulationActivity used to estimate the
-  // device's resting noise floor (20th percentile). This makes onset/offset
-  // thresholds adapt to camera/MediaPipe jitter so a noisy resting signal can
-  // never keep the counter stuck in an endless "long speech" abort.
-  private val activityWindow = FloatArray(64)
-  private var activityIndex = 0
-  private var activityCount = 0
+  // Rolling ~2.5 s window of strictly idle resting samples used for an
+  // additive noise floor (25th percentile).
+  private val idleWindow = FloatArray(64)
+  private var idleIndex = 0
+  private var idleCount = 0
 
+  var isActive: Boolean = false
+    private set
   var lastVetoReason: String? = null
+    private set
+  var lastActivity: Float = 0f
+    private set
+  var lastEffectiveOnset: Float = 0f
+    private set
+  var lastEffectiveOffset: Float = 0f
     private set
 
   fun setSensitivity(sensitivity: String) {
@@ -73,23 +84,27 @@ class LipUtteranceCounter(
     peakActivity = 0f
     frames.clear()
     qualities.clear()
-    activityIndex = 0
-    activityCount = 0
+    idleIndex = 0
+    idleCount = 0
+    isActive = false
+    lastActivity = 0f
+    lastEffectiveOnset = 0f
+    lastEffectiveOffset = 0f
     lastVetoReason = null
   }
 
-  private fun pushActivity(activity: Float) {
-    activityWindow[activityIndex] = activity
-    activityIndex = (activityIndex + 1) % activityWindow.size
-    if (activityCount < activityWindow.size) activityCount++
+  private fun pushIdle(activity: Float) {
+    idleWindow[idleIndex] = activity
+    idleIndex = (idleIndex + 1) % idleWindow.size
+    if (idleCount < idleWindow.size) idleCount++
   }
 
-  private fun noiseFloor(): Float {
-    if (activityCount < 8) return 0f
-    val sorted = FloatArray(activityCount) { activityWindow[it] }
+  private fun idleFloor(): Float {
+    if (idleCount < 8) return 0f
+    val sorted = FloatArray(idleCount) { idleWindow[it] }
     sorted.sort()
-    // 10th percentile = quiet resting activity, robust to movement spikes.
-    val idx = ((activityCount - 1) * 0.10f).toInt().coerceIn(0, activityCount - 1)
+    // 25th percentile = typical resting noise level, robust to spikes.
+    val idx = ((idleCount - 1) * 0.25f).toInt().coerceIn(0, idleCount - 1)
     return sorted[idx]
   }
 
@@ -107,16 +122,24 @@ class LipUtteranceCounter(
     val ts = frame.timestampNs
     val activity = frame.articulationActivity
     val motion = max(frame.instantMotionRms, frame.lipMotionRms)
-    // Feed the noise-floor window only with quiet/idle samples. Active speech
-    // peaks must never raise the floor (otherwise continuous talking would
-    // break abort logic or suppress the very phrase that is being learned).
-    if (!abortedLongSpeech && activity < p.onsetActivity * 1.8f) {
-      pushActivity(activity)
+    lastActivity = activity
+
+    var floor = idleFloor()
+    var effOnset = max(p.onsetActivity, floor + p.onsetMargin)
+    var effOffset = max(p.offsetActivity, floor + p.offsetMargin)
+    var effMinPeak = max(p.minPeakMotion, floor + p.peakMargin)
+
+    // Only feed strictly idle samples into the noise floor; movement and
+    // active utterance frames must never raise it.
+    if (!inUtterance && !abortedLongSpeech && activity < effOnset) {
+      pushIdle(activity)
+      floor = idleFloor()
+      effOnset = max(p.onsetActivity, floor + p.onsetMargin)
+      effOffset = max(p.offsetActivity, floor + p.offsetMargin)
+      effMinPeak = max(p.minPeakMotion, floor + p.peakMargin)
     }
-    val floor = noiseFloor()
-    val effOnset = max(p.onsetActivity, floor * 2.2f)
-    val effOffset = max(p.offsetActivity, floor * 1.6f)
-    val effMinPeak = max(p.minPeakMotion, floor * 2.2f)
+    lastEffectiveOnset = effOnset
+    lastEffectiveOffset = effOffset
 
     if (abortedLongSpeech) {
       if (activity < effOffset) {
@@ -144,11 +167,14 @@ class LipUtteranceCounter(
           peakMotion = max(peakMotion, motion)
           peakActivity = max(peakActivity, activity)
         }
-        frames.add(frame)
-        qualities.add(quality)
+        if (frames.size < 240) {
+          frames.add(frame)
+          qualities.add(quality)
+        }
         val heldMs = (ts - activeSinceNs) / 1_000_000f
         if (heldMs >= p.onsetHoldMs || frames.size >= 2) {
           inUtterance = true
+          isActive = true
           utteranceStartNs = activeSinceNs
           lastActiveNs = ts
           restSinceNs = 0L
@@ -164,7 +190,24 @@ class LipUtteranceCounter(
     }
 
     // Inside an active lip articulation segment.
-    if (activity >= effOffset) {
+    val elapsedMs = (ts - utteranceStartNs) / 1_000_000f
+    val marCentered = if (frame.features.isNotEmpty()) abs(frame.features[0]) else 1f
+    val inValley = activity <= effOffset * 1.25f || marCentered <= 0.015f
+
+    if (!inValley || activity >= effOnset) {
+      val restSince = restSinceNs
+      if (restSince != 0L && activity >= effOnset) {
+        val restMs = (ts - restSince) / 1_000_000f
+        val completedMs = (lastActiveNs - utteranceStartNs) / 1_000_000f + 40f
+        // Lip-closure valley splitter: a clear 80 ms+ closure after at least
+        // one complete phrase (>=420 ms) separates back-to-back recitations
+        // even when the pause is shorter than offsetHoldMs.
+        if (restMs >= 80f && completedMs >= 420f) {
+          val finished = finalizeUtterance(p, artifactFilter, effMinPeak)
+          startNewUtterance(ts, frame, quality, motion, activity)
+          return finished
+        }
+      }
       restSinceNs = 0L
       lastActiveNs = ts
       peakMotion = max(peakMotion, motion)
@@ -173,39 +216,72 @@ class LipUtteranceCounter(
         frames.add(frame)
         qualities.add(quality)
       }
-      val elapsedMs = (ts - utteranceStartNs) / 1_000_000f
       if (elapsedMs > p.maxDurationMs) {
         inUtterance = false
+        isActive = false
         abortedLongSpeech = true
         restSinceNs = 0L
         activeSinceNs = 0L
         frames.clear()
         qualities.clear()
+        peakMotion = 0f
+        peakActivity = 0f
         lastVetoReason = "long_speech"
       }
       return null
     }
 
-    // Lips returned near rest; wait for offsetHoldMs before finalizing.
+    // Lips in closure valley / near rest; wait for offsetHoldMs before
+    // finalizing unless the activity rises again (handled above).
     if (restSinceNs == 0L) restSinceNs = ts
     val restMs = (ts - restSinceNs) / 1_000_000f
-    if (restMs < p.offsetHoldMs) return null
+    if (restMs >= p.offsetHoldMs) {
+      val finished = finalizeUtterance(p, artifactFilter, effMinPeak)
+      inUtterance = false
+      isActive = false
+      activeSinceNs = 0L
+      restSinceNs = 0L
+      return finished
+    }
+    return null
+  }
 
-    // Finalize candidate lip repetition.
+  private fun startNewUtterance(
+    ts: Long,
+    frame: LipLandmarkExtractor.LipFeatureFrame,
+    quality: Float,
+    motion: Float,
+    activity: Float,
+  ) {
+    inUtterance = true
+    isActive = true
+    activeSinceNs = ts
+    utteranceStartNs = ts
+    lastActiveNs = ts
+    restSinceNs = 0L
+    peakMotion = motion
+    peakActivity = activity
+    frames.clear()
+    qualities.clear()
+    if (frames.size < 240) {
+      frames.add(frame)
+      qualities.add(quality)
+    }
+  }
+
+  private fun finalizeUtterance(
+    p: Params,
+    artifactFilter: LipArtifactFilter,
+    effMinPeak: Float,
+  ): LipUtteranceMatch? {
     val startNs = utteranceStartNs
     val endNs = max(startNs, lastActiveNs)
     val durationMs = (endNs - startNs) / 1_000_000f + 40f
     val segFrames = ArrayList(frames)
     val segQualities = FloatArray(qualities.size) { qualities[it] }
-    // Peak energy must include articulationActivity (displacement from rest):
-    // slow silent mouthing can have a high displacement activity even when
-    // per-frame velocity (peakMotion) is modest.
     val peak = max(peakMotion, peakActivity)
     val peakAct = peakActivity
 
-    inUtterance = false
-    activeSinceNs = 0L
-    restSinceNs = 0L
     frames.clear()
     qualities.clear()
     peakMotion = 0f
@@ -220,13 +296,11 @@ class LipUtteranceCounter(
       return null
     }
 
-    // Run yawn, smile, and visual quality vetoes (skip strict flat_line floor in
-    // relaxed mode since peakMotion already verified real articulation above).
     val veto = artifactFilter.evaluateWithQuality(segFrames, segQualities, templateMeanMotion = 0f)
     if (!veto.passed) {
-      val relaxedFlatOk = veto.reason == "flat_line" && peak >= effMinPeak && veto.meanQuality >= p.minVisualQuality
-      val relaxedQualityOk = veto.reason == "low_visual_quality" && veto.meanQuality >= p.minVisualQuality
-      if (!relaxedFlatOk && !relaxedQualityOk) {
+      val flatOk = veto.reason == "flat_line" && peak >= effMinPeak && veto.meanQuality >= p.minVisualQuality
+      val qualityOk = veto.reason == "low_visual_quality" && veto.meanQuality >= p.minVisualQuality
+      if (!flatOk && !qualityOk) {
         lastVetoReason = veto.reason
         return null
       }
@@ -244,33 +318,42 @@ class LipUtteranceCounter(
 
   private fun paramsFor(sensitivity: String): Params = when (sensitivity) {
     "strict" -> Params(
-      onsetActivity = 0.016f,
-      offsetActivity = 0.008f,
+      onsetActivity = 0.021f,
+      onsetMargin = 0.0112f,
+      offsetActivity = 0.0112f,
+      offsetMargin = 0.0056f,
+      peakMargin = 0.014f,
       onsetHoldMs = 90f,
-      offsetHoldMs = 230f,
+      offsetHoldMs = 170f,
       minDurationMs = 220f,
       maxDurationMs = 4500f,
-      minPeakMotion = 0.013f,
+      minPeakMotion = 0.014f,
       minVisualQuality = 0.25f,
     )
     "relaxed" -> Params(
-      onsetActivity = 0.006f,
-      offsetActivity = 0.003f,
+      onsetActivity = 0.00975f,
+      onsetMargin = 0.0052f,
+      offsetActivity = 0.0052f,
+      offsetMargin = 0.0026f,
+      peakMargin = 0.0065f,
       onsetHoldMs = 40f,
-      offsetHoldMs = 160f,
+      offsetHoldMs = 100f,
       minDurationMs = 110f,
       maxDurationMs = 5000f,
-      minPeakMotion = 0.0045f,
+      minPeakMotion = 0.0065f,
       minVisualQuality = 0.08f,
     )
     else -> Params(
-      onsetActivity = 0.009f,
-      offsetActivity = 0.0045f,
+      onsetActivity = 0.015f,
+      onsetMargin = 0.008f,
+      offsetActivity = 0.008f,
+      offsetMargin = 0.004f,
+      peakMargin = 0.010f,
       onsetHoldMs = 50f,
-      offsetHoldMs = 200f,
+      offsetHoldMs = 130f,
       minDurationMs = 140f,
       maxDurationMs = 4500f,
-      minPeakMotion = 0.007f,
+      minPeakMotion = 0.010f,
       minVisualQuality = 0.12f,
     )
   }

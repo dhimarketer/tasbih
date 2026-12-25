@@ -86,7 +86,9 @@ class LipArtifactFilterTest {
     val angled = filter.computeVisualQuality(true, 55f, 0f, 0.5f)
     assertEquals(0f, angled.quality, 1e-6f)
     assertFalse(angled.poseOk)
-    val dark = filter.computeVisualQuality(true, 0f, 0f, 0.05f)
+    val dark = filter.computeVisualQuality(true, 0f, 0f, 0.02f)
     assertEquals(0f, dark.quality, 1e-6f)
+    val shadedCabin = filter.computeVisualQuality(true, 5f, 5f, 0.10f)
+    assertTrue(shadedCabin.quality > 0.3f)
   }
 }

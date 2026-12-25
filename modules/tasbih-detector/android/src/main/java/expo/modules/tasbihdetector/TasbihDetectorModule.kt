@@ -722,8 +722,13 @@ class TasbihDetectorModule : Module() {
             }
             if (!accepted) {
               lastVetoReason = pattern?.lastReason ?: "phrase_mismatch"
-              lastPhraseMismatchStartNs = match.startNs
-              lastPhraseMismatchEndNs = match.endNs
+              // Only suppress an overlapping lip count for clearly loud spoken
+              // phrases; soft whispers / cabin noise must not kill real lips.
+              val loudRejectedSpeech = match.confidence >= 0.75f && match.peakRms >= 0.04f
+              if (loudRejectedSpeech) {
+                lastPhraseMismatchStartNs = match.startNs
+                lastPhraseMismatchEndNs = match.endNs
+              }
             } else {
               lastVetoReason = null
               val (meanQv, maxMotion) = lipStatsForSpan(match.startNs, match.endNs)
@@ -802,6 +807,7 @@ class TasbihDetectorModule : Module() {
   ) {
     val extractor = lipExtractor ?: return
     val filter = artifactFilter ?: return
+    extractor.setSpeechActive(lipCounter?.isActive == true)
     val frame = runCatching { extractor.extract(landmarks, blendshapes, timestampNs) }.getOrNull() ?: return
     val q = filter.computeVisualQuality(true, yawDeg, pitchDeg, luma)
 
@@ -1216,6 +1222,8 @@ class TasbihDetectorModule : Module() {
     payload["lipDtwDist"] = lastLipDist.toDouble()
     payload["lipThreshold"] = currentLipThreshold.toDouble()
     payload["lipMotionRms"] = lastLipMotion.toDouble()
+    payload["lipActivity"] = (lipCounter?.lastActivity ?: 0f).toDouble()
+    payload["lipOnset"] = (lipCounter?.lastEffectiveOnset ?: 0f).toDouble()
     payload["headYawDeg"] = lastYaw.toDouble()
     payload["headPitchDeg"] = lastPitch.toDouble()
     payload["luma"] = lastLuma.toDouble()

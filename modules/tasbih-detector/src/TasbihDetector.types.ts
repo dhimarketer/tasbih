@@ -79,6 +79,8 @@ export interface DiagnosticEvent {
   lipDtwDist: number;
   lipThreshold: number;
   lipMotionRms: number;
+  lipActivity?: number;
+  lipOnset?: number;
   headYawDeg: number;
   headPitchDeg: number;
   luma: number;

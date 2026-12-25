@@ -134,6 +134,36 @@ class LipLandmarkExtractorTest {
   }
 
   @Test
+  fun openMouthFrameZeroBaselineConvergesAtRestWithin15s() {
+    val extractor = LipLandmarkExtractor()
+    val open = openMouthLandmarks().toList()
+    val rest = baseLandmarks().toList()
+    // Frame 0 captures the mouth already open (e.g. user starts mid-recitation).
+    val first = extractor.extract(open, mapOf("jawOpen" to 0.6f), 0L)
+    val openBaseline = extractor.restingBaseline()[0]
+    assertTrue(openBaseline > 0.2f)
+    assertTrue(first.articulationActivity >= 0f)
+
+    // Then lips rest for 1.5 s at 25 FPS.
+    var last = first
+    for (i in 1..38) {
+      last = extractor.extract(rest, mapOf("jawOpen" to 0.05f), i * 40_000_000L)
+    }
+    val restMarInner = last.marInner
+    val baselineAfter = extractor.restingBaseline()[0]
+    assertEquals(
+      "resting baseline should converge to closed-mouth resting value",
+      restMarInner,
+      baselineAfter,
+      0.02f,
+    )
+    assertTrue(
+      "articulation activity should settle near rest after convergence",
+      last.articulationActivity < 0.04f,
+    )
+  }
+
+  @Test
   fun rotationPreservesDistancesUsedByRatios() {
     val base = baseLandmarks()
     val scaled = transform(base, 17.0, 2.0)

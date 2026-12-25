@@ -37,6 +37,9 @@ export function DiagnosticOverlay({
         </Text>
         <Text style={styles.cell}>lipMotion {fmt(d?.lipMotionRms ?? 0, 3)}</Text>
         <Text style={styles.cell}>
+          lipAct {fmt(d?.lipActivity ?? 0, 3)}/{fmt(d?.lipOnset ?? 0, 3)}
+        </Text>
+        <Text style={styles.cell}>
           yaw {fmt(d?.headYawDeg ?? 0, 0)}° pitch {fmt(d?.headPitchDeg ?? 0, 0)}°
         </Text>
         <Text style={styles.cell}>luma {fmt(d?.luma ?? 0, 2)}</Text>

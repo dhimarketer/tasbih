@@ -232,17 +232,17 @@ When a tasbih has no stored template, `template = null` still supports `Auto` / 
 
 #### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
 When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
-- **Lip-only activity signal**: `LipLandmarkExtractor` excludes jaw/chin/whole-face dims (jawDrop 7, jawOpen 8, mouth width 2/3) and computes `instantMotionRms` from lip velocity dims (0,1,4,9,10,11,12 — MAR inner/outer, LAR, mouthClose/Funnel/Pucker/Press), time-normalized by frame `dt` to 40 ms so 10–30 FPS cameras behave consistently. `articulationDev` is baseline-centered displacement RMS of lip dims (0,1,4,5,6,9,10,11,12,13,14,15,16,17), `articulationActivity` is EMA-smoothed `max(instantMotionRms, 0.45 * articulationDev)`, and `lipMotionRms` is time-bounded to ~300 ms. Baseline converges whenever `lipMotionRms < 0.015`, and head-pose yaw/pitch uses proper rotation-matrix decomposition (`atan2(-r20, √(r00²+r10²))`, `atan2(r21, r22)`) with relaxed limits (yaw 48°, pitch 42°) so natural dashboard angles are not rejected as "Turned".
-- **Adaptive noise floor**: a rolling ~2.5 s window of quiet `articulationActivity` samples (only below `1.8 × onsetActivity`) yields a 10th-percentile resting floor; effective onset = `max(onsetActivity, 2.2 × floor)`, effective offset = `max(offsetActivity, 1.6 × floor)`, effective min peak = `max(minPeakMotion, 2.2 × floor)` so high device/MediaPipe jitter can never cause an endless long-speech abort or suppress real mouthing.
-- **Time-based hysteresis segmentation**: onset when `articulationActivity >= effectiveOnset` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based (`onsetHoldMs`, `offsetHoldMs`) rather than frame-count based.
-- **Calibrated sessions too**: generic lip-burst counting is also used when a template exists, so silent lip reading does not silently fail on stale/mismatched lip templates.
+- **Lip-only activity signal (v0.1.7)**: `LipLandmarkExtractor` uses a focused 9-channel lip/speech set (`0 marInner, 1 marOuter, 4 LAR, 8 jawOpen ×0.75, 10 mouthFunnel, 11 mouthPucker, 12 mouthPress, 16 mouthLowerDown, 17 mouthUpperUp`) with **top-3 mean** of abs time-normalized deltas (`instantMotionRms`) and abs baseline-centered displacement. A single low-lag 2-frame `[0.30, 0.70]` raw smoothing is applied (no second EMA); `articulationActivity = max(lipVelocity, 0.70 * lipTop3Displacement)`. `lipMotionRms` is a time-bounded ~300 ms RMS of `lipVelocity`. Resting baseline uses time-normalized `alpha = 1 - exp(-dt/tau)` (400 ms warmup over first 1.5 s of low-velocity idle frames, then 3000 ms drift while idle) and is frozen by `setSpeechActive(...)` during active utterances. Head pose uses proper rotation decomposition (`atan2(-r20, √(r00²+r10²))`, `atan2(r21, r22)`) with relaxed yaw 48° / pitch 42° limits. Camera analysis prefers `640×480`, confidence `0.45/0.35/0.35`, and `lumaScore = ((luma - 0.04) / 0.14)`.
+- **Additive noise floor**: a rolling ~2.5 s window of strictly idle samples (`!inUtterance && !aborted && activity < effectiveOnset`) yields a 25th-percentile resting floor; effective onset = `max(onsetActivity, floor + onsetMargin)`, effective offset = `max(offsetActivity, floor + offsetMargin)`, effective min peak = `max(minPeakMotion, floor + peakMargin)`. Balanced margins = `0.008 / 0.004 / 0.010`; relaxed ≈0.65×, strict ≈1.4×.
+- **Time-based hysteresis + closure valley splitter**: onset when `articulationActivity >= effectiveOnset` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based. While active and elapsed ≥420 ms, an 80 ms+ lip closure valley (`activity <= 1.25 * effectiveOffset` or `|features[0]| <= 0.015`) followed by rising activity finalizes and emits the completed repetition and starts the next one, so back-to-back silent recitations with 100–120 ms closures count 5-for-5 instead of merging into `long_speech`.
+- **Calibrated sessions too**: generic lip-burst counting is also used when a template exists, so silent lip reading does not silently fail on stale/mismatched lip templates. In uncalibrated AUTO, a rejected spoken phrase suppresses overlapping lip counts only when it was loud speech (`confidence >= 0.75 && peakRms >= 0.04`), never for soft whispers/noise.
 - **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; peak energy includes `articulationActivity` so slow silent mouthing is not rejected as flat-line. Segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
 - **Sensitivity presets**:
   | Preset | onsetActivity | offsetActivity | onsetHoldMs | offsetHoldMs | minDurationMs | maxDurationMs | minPeakMotion | minVisualQuality |
   |---|---|---|---|---|---|---|---|---|
-  | `strict` | 0.016 | 0.008 | 90 | 230 | 220 | 4500 | 0.013 | 0.25 |
-  | `balanced` | 0.009 | 0.0045 | 50 | 200 | 140 | 4500 | 0.007 | 0.12 |
-  | `relaxed` | 0.006 | 0.003 | 40 | 160 | 110 | 5000 | 0.0045 | 0.08 |
+  | `strict` | 0.021 | 0.0112 | 90 | 170 | 220 | 4500 | 0.014 | 0.25 |
+  | `balanced` | 0.015 | 0.008 | 50 | 130 | 140 | 4500 | 0.010 | 0.12 |
+  | `relaxed` | 0.00975 | 0.0052 | 40 | 100 | 110 | 5000 | 0.0065 | 0.08 |
 - **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`. Camera luma falls back to the last computed frame value instead of `0f` when metadata is briefly missing, preventing visual-quality blackout.
 
 #### G. Zero-Calibration Auto Phrase Pattern Matcher (`AutoPhraseMatcher.kt`)
@@ -774,9 +774,9 @@ Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD en
 
 ---
 
-## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.5) & Further Development Roadmap
+## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.7) & Further Development Roadmap
 
-### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.5`
+### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.7`
 
 An on-device review after `0.1.0` / `0.1.1` / `0.1.2` identified the following real-world issues — all of which have been implemented through `0.1.3` (do **not** revert these changes). Pure-Kotlin components (`VoiceUtteranceCounter`, `LipUtteranceCounter`, `LipLandmarkExtractor`, `SubsequenceDtwMatcher`, `TemplateBuilder`) have unit-test coverage; camera, module lifecycle, and UI fixes are verified by build/typecheck and the on-device checklist rather than automated tests.
 
@@ -835,3 +835,60 @@ Prioritized tasks for the next development & field-testing iterations:
       - `OpenWakeWordEmbeddingExtractor` 480-sample overlap continuity (bit-exact 8 mel frames per 80 ms step).
       - `TasbihDetectorModule` uncalibrated vs calibrated session lifecycles and enrollment rep segmentation.
       - `MilestoneAnnouncer` self-mute ordering on first-time delayed TTS initialization.
+
+---
+
+### 12.3 Lip-Reading Reliability Redesign (Implemented in v0.1.7)
+
+Field testing after the head-pose fix (`atan2` + 48°/42° limits) and lip-only activity filter showed that **lip reading still misses most silent lip movements**. A full audit of `LipLandmarkExtractor.kt`, `LipUtteranceCounter.kt`, `LipArtifactFilter.kt`, `HeadlessCameraController.kt`, and `TasbihDetectorModule.kt` identified **6 specific root causes**, all implemented in `v0.1.7` with new regression tests (subtle movement over jitter, 5 back-to-back short-closure reps, frame-0 open-mouth baseline convergence, yawn/smile/flat-line rejections):
+
+#### Root Causes Identified
+1. **~8× Signal Dilution + Double Smoothing + Missing `jawOpen` (`LipLandmarkExtractor.kt`)**:
+   - `lipDisplacementDims` computes RMS across **14 dimensions**, diluting the 3–4 dimensions that actually move during a short silent tasbih by `√14 = 3.74×`, and then multiplies by `0.45f` (**~8.3× total attenuation**).
+   - Two stacked low-pass filters — 3-frame FIR `[0.25, 0.50, 0.25]` *before* deltas AND `0.45/0.55` EMA *after* deltas — introduce ~150–250 ms of lag and flatten fast syllables (*SubhanAllah* is ~150 ms/syllable).
+   - Excluding `jawOpen` removed MediaPipe's cleanest, highest-SNR pose-normalized blendshape for open Arabic vowels (`/a/`, `/aa/` in *Sub-haa-nal-lah*, *Al-laa-hu Ak-bar*). MediaPipe's `jawOpen` is already 3D pose-normalized (head nodding does not trigger it), and yawns are already caught by `LipArtifactFilter`.
+2. **Adaptive Noise Floor Self-Suppression (`LipUtteranceCounter.kt`)**:
+   - `effOnset = max(p.onsetActivity, floor * 2.2f)` and `effOffset = max(p.offsetActivity, floor * 1.6f)` inflate thresholds 2–3× above `p.onsetActivity` whenever resting landmark jitter is `0.008–0.012`, pushing `effOnset` to `0.018–0.026` — above the attenuated gentle lip-movement peak!
+3. **Slow, Non-Time-Normalized `restingMean` Convergence & Drift (`LipLandmarkExtractor.kt`)**:
+   - Frame 0 locks `restingMean` to whatever the mouth is doing at the moment Start is pressed (often parted/smiling). At per-frame `alpha = 0.02f` (not scaled by `dtMs`), convergence at 10–12 FPS takes **12–15 seconds**, keeping `articulationDev` artificially high so `LipUtteranceCounter` hits `maxDurationMs` → `long_speech` abort → zero counts.
+   - Conversely, gentle silent mouthing with `lipMotionRms < 0.015f` pulls `restingMean` *toward* the moving mouth, shrinking the signal further.
+4. **Back-to-Back Silent Recitations Merge Into `long_speech` Abort (`LipUtteranceCounter.kt`)**:
+   - Silent lip reciters typically pause only **80–180 ms** between repetitions. With EMA decay lag (~150 ms) + `offsetHoldMs = 200 ms`, consecutive *SubhanAllah*s merge into a single segment, exceed `maxDurationMs = 4500 ms`, and trigger `abortedLongSpeech` → **0 counts**.
+5. **Low Resolution, Strict Face Tracking Confidence & Dim-Cabin `lumaScore` (`HeadlessCameraController.kt`, `LipArtifactFilter.kt`)**:
+   - `480×360` at dashboard distance (~60 cm) leaves only ~2–6 px between inner lips (`13`/`14`); MediaPipe crops the face ROI internally so **`640×480`** gives ~1.8× more lip pixels at virtually the same inference cost.
+   - `minFacePresenceConfidence = 0.5f` / `minTrackingConfidence = 0.5f` flickers to `onNoFace` under mild car shadows or dashboard angles, resetting `lipCounter` mid-phrase.
+   - `lumaScore = ((luma - 0.08f) / 0.14f)` drops `quality` below `minVisualQuality` in shaded car interiors (`luma ≈ 0.09–0.11`) even when MediaPipe landmarks are solid.
+6. **Whisper / Noise `phrase_mismatch` Collaterally Vetoing Valid Lip Counts in `Auto` Mode (`TasbihDetectorModule.kt`)**:
+   - `overlapsRejectedAudio` vetoes a valid `LipUtteranceCounter` count whenever `autoPhraseMatcher` rejects an overlapping audio snippet. Soft whispers or cabin noise that trip VAD fail audio matching and then silently kill the real lip count too.
+
+#### Concrete Implementation Plan for the Coding Agent
+1. **High-SNR, Un-Diluted Lip Activity Signal (`LipLandmarkExtractor.kt`)**:
+   - Use a focused **8-channel speech-articulator set** (pose-normalized):
+     `0: marInner`, `1: marOuter`, `4: lar`, `8: jawOpen (weight 0.75f)`, `10: mouthFunnel`, `11: mouthPucker`, `12: mouthPress`, `16: mouthLowerDown` (+ `17: mouthUpperUp`).
+   - Replace 14-dim RMS with **top-3 mean** (`topKMean(abs(centered), k = 3)` for displacement and `topKMean(abs(timeNormalizedDelta), k = 3)` for velocity) so moving 2–3 articulators produces full un-diluted amplitude.
+   - Remove the double low-pass stack: keep **only** a single light smoothing stage (e.g. 2-frame `[0.30, 0.70]` on raw dims OR light EMA `0.65 * raw + 0.35 * prev` on activity, not both).
+   - Compute `lipActivity = max(lipVelocity, 0.70f * lipDisplacement)`.
+   - Make `restingMean` **time-normalized** (`alpha = 1 - exp(-dtMs / tauMs)`): fast warmup (`tau = 400 ms`) during the first 1.5 s of low-velocity frames, then slow drift tracking (`tau = 3000 ms`) **only** when idle (`lipVelocity < idleVelThresh`), and freeze `restingMean` while `LipUtteranceCounter` is inside an active utterance so slow silent mouthing never pulls the baseline toward the open mouth.
+2. **Additive Noise-Floor & Closure-Valley Splitting (`LipUtteranceCounter.kt`)**:
+   - Only push strictly idle samples (`!inUtterance && activity < effOnset`) into the rolling noise-floor buffer (use 25th percentile / median of idle samples).
+   - Replace multiplicative `floor * 2.2f` with an **additive margin** above the resting floor:
+     - `effOnset = max(p.onsetActivity, floor + p.onsetMargin)`
+     - `effOffset = max(p.offsetActivity, floor + p.offsetMargin)`
+     - `effMinPeak = max(p.minPeakMotion, floor + p.peakMargin)`
+     *(Starting defaults — `balanced`: `onsetActivity = 0.015`, `onsetMargin = 0.008`, `offsetActivity = 0.008`, `offsetMargin = 0.004`, `peakMargin = 0.010`, `offsetHoldMs = 130 ms`; `relaxed`: margins `~0.65×`, `offsetHoldMs = 100 ms`; `strict`: margins `~1.4×`, `offsetHoldMs = 170 ms`.)*
+   - **Lip-closure valley splitter for continuous silent recitation**: while `inUtterance` and elapsed `>= 420 ms`, if `activity` dips to a clear local trough (`<= effOffset * 1.25f` or `marInner` returns within `0.015` of resting `marInner`) for `>= 80 ms` and then rises back above `effOnset`, **finalize and emit the completed repetition at the trough** and immediately start the next repetition — preventing back-to-back silent recitations from merging into `long_speech`.
+   - Only trigger `abortedLongSpeech` if activity stays continuously high *without any closure valleys* for `> 4.5 s`.
+3. **Sharper Camera Input & Steadier Tracking (`HeadlessCameraController.kt`, `LipArtifactFilter.kt`)**:
+   - Bump `ImageAnalysis` preferred resolution from `Size(480, 360)` → `Size(640, 480)`.
+   - Lower `minFaceDetectionConfidence = 0.45f`, `minFacePresenceConfidence = 0.35f`, `minTrackingConfidence = 0.35f`.
+   - Relax `lumaScore(luma)` ramp to `((luma - 0.04f) / 0.14f).coerceIn(0f, 1f)` so dim cabin lighting does not falsely zero out visual quality when landmarks are valid.
+4. **Fix Collateral `phrase_mismatch` Lip Veto (`TasbihDetectorModule.kt`)**:
+   - Only apply `overlapsRejectedAudio` to suppress an overlapping lip count when the rejected audio segment was **clearly loud speech** (e.g., `meanVad >= 0.75f && peakRms >= 0.04f`), never for soft whispers or low-energy noise.
+5. **Diagnostic HUD Observability (`TasbihDetectorModule.kt`, `DiagnosticOverlay.tsx`)**:
+   - Expose live `lipAct / effOnset` (actual `articulationActivity` vs effective threshold), `cameraFps`, and `lastVetoReason` in the Diagnostic HUD so on-device tuning takes seconds instead of guesswork.
+6. **Unit Tests (`LipLandmarkExtractorTest.kt`, `LipUtteranceCounterTest.kt`)**:
+   - Add regression tests for:
+     - Subtle silent lip movement on top of realistic resting jitter (`floor = 0.010`) still counting cleanly.
+     - Back-to-back silent *SubhanAllah*s with only `100–120 ms` lip closures counting 5-for-5 (no merge / no `long_speech` abort).
+     - Frame-0 open-mouth start converging rapidly within `< 1.5 s` instead of locking into `long_speech`.
+     - Yawn, smile, and continuous flat chewing still rejected.

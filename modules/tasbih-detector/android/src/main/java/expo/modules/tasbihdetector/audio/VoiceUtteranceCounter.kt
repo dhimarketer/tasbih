@@ -20,6 +20,7 @@ class VoiceUtteranceCounter(
     val endNs: Long,
     val durationMs: Float,
     val confidence: Float,
+    val peakRms: Float = 0f,
   )
 
   private data class Params(
@@ -160,6 +161,7 @@ class VoiceUtteranceCounter(
       endNs = endNs,
       durationMs = durationMs,
       confidence = meanVad.coerceIn(0.4f, 1.0f),
+      peakRms = peak,
     )
   }
 

@@ -225,9 +225,9 @@ class HeadlessCameraController(
       .setBaseOptions(baseOptions)
       .setRunningMode(RunningMode.LIVE_STREAM)
       .setNumFaces(1)
-      .setMinFaceDetectionConfidence(0.5f)
-      .setMinFacePresenceConfidence(0.5f)
-      .setMinTrackingConfidence(0.5f)
+      .setMinFaceDetectionConfidence(0.45f)
+      .setMinFacePresenceConfidence(0.35f)
+      .setMinTrackingConfidence(0.35f)
       .setOutputFaceBlendshapes(true)
       .setOutputFacialTransformationMatrixes(true)
       .setResultListener { result, _ ->
@@ -245,7 +245,7 @@ class HeadlessCameraController(
     val resolutionSelector = ResolutionSelector.Builder()
       .setResolutionStrategy(
         ResolutionStrategy(
-          Size(480, 360),
+          Size(640, 480),
           ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
         )
       )
