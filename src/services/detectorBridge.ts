@@ -118,16 +118,26 @@ export async function ensureDetectorPermissions(mode: DetectorMode): Promise<Per
   if (mode === 'lip') {
     return cameraGranted
       ? { granted: true, effectiveMode: 'lip' }
-      : { granted: false, effectiveMode: 'auto', error: 'Camera permission is required for Lips Only mode.' };
+      : {
+          granted: false,
+          effectiveMode: 'auto',
+          error: 'Camera permission is required for Lips Only mode. Enable Camera in Android Settings.',
+        };
   }
 
   if (micGranted && cameraGranted) return { granted: true, effectiveMode: 'auto' };
-  if (micGranted) return { granted: true, effectiveMode: 'mic' };
+  if (micGranted) {
+    return {
+      granted: true,
+      effectiveMode: 'mic',
+      error: 'Camera permission unavailable — lip reading is off. Enable Camera in Android Settings.',
+    };
+  }
   if (cameraGranted) return { granted: true, effectiveMode: 'lip' };
   return {
     granted: false,
     effectiveMode: 'auto',
-    error: 'Camera and microphone permissions were denied. Enable at least one in Android settings.',
+    error: 'Camera and microphone permissions were denied. Enable at least one in Android Settings.',
   };
 }
 

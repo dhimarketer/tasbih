@@ -400,8 +400,10 @@ class TasbihDetectorModule : Module() {
     }
 
     voiceCounter = null
-    lipCounter = null
     autoPhraseMatcher = null
+    // Generic lip-burst counting works for calibrated templates too, so silent
+    // lip reading never silently fails because of template/threshold mismatch.
+    lipCounter = LipUtteranceCounter(sensitivityStr)
     val meanMotion = parsedTemplate.lipMeanMotion
     val engine = FusionEngine(
       mode = fusionModeFrom(modeStr),
@@ -827,84 +829,45 @@ class TasbihDetectorModule : Module() {
     lipHistory.addLast(LipSample(timestampNs, frame, q.quality))
     while (lipHistory.size > 500) lipHistory.removeFirst()
 
-    // Uncalibrated sessions count generic mouth-articulation bursts (no template needed).
-    if (template == null) {
-      if (!q.poseOk) {
-        if (awayStartNs == 0L) awayStartNs = timestampNs
-        if (timestampNs - awayStartNs > 500_000_000L) {
-          lipCounter?.reset()
-        }
-      } else {
-        awayStartNs = 0L
-        if (modeStr != "mic") {
-          val counter = lipCounter
-          val engine = fusionEngine
-          if (counter != null && engine != null) {
-            val match = counter.onFrame(frame, q.quality, filter)
-            if (counter.lastVetoReason != null) {
-              lastVetoReason = counter.lastVetoReason
-            }
-            if (match != null) {
-              val overlapsRejectedAudio =
-                lastPhraseMismatchEndNs > 0L &&
-                  match.startNs <= lastPhraseMismatchEndNs + 250_000_000L &&
-                  match.endNs >= lastPhraseMismatchStartNs - 250_000_000L
-              if (overlapsRejectedAudio) {
-                // Spoken phrase was rejected as a different tasbih pattern;
-                // do not count its simultaneous lip movement either.
-                lastVetoReason = "phrase_mismatch"
-              } else {
-                lastLipDist = 0f
-                val results = engine.onMatch(
-                  FusionMatch(
-                    modality = Modality.LIP,
-                    startNs = match.startNs,
-                    endNs = match.endNs,
-                    confidence = match.confidence,
-                    durationMs = match.durationMs,
-                  )
-                )
-                handleFusionResults(results)
-              }
-            }
-          }
-        }
-      }
-      maybeEmitStatus()
-      maybeEmitDiagnostic()
-      return
-    }
-
+    // Generic lip-burst counting works for both calibrated and uncalibrated
+    // sessions (no template needed for lip reading).
     if (!q.poseOk) {
       if (awayStartNs == 0L) awayStartNs = timestampNs
-      if (timestampNs - awayStartNs > 600_000_000L) {
-        lipMatcher?.resetState()
+      if (timestampNs - awayStartNs > 500_000_000L) {
+        lipCounter?.reset()
       }
-      maybeEmitStatus()
-      maybeEmitDiagnostic()
-      return
     } else {
       awayStartNs = 0L
-    }
-
-    if (modeStr != "mic") {
-      val matcher = lipMatcher
-      if (matcher != null) {
-        val candidate = matcher.onFrame(timestampNs, frame.features)
-        lastLipDist = if (matcher.lastDistance.isFinite()) matcher.lastDistance else 0f
-        if (candidate != null) {
-          val engine = fusionEngine
-          if (engine != null) {
-            val results = engine.onMatch(
-              FusionMatch(
-                modality = Modality.LIP,
-                startNs = candidate.startNs,
-                endNs = candidate.endNs,
-                confidence = candidate.confidence,
-                durationMs = candidate.durationMs,
+      if (modeStr != "mic") {
+        val counter = lipCounter
+        val engine = fusionEngine
+        if (counter != null && engine != null) {
+          val match = counter.onFrame(frame, q.quality, filter)
+          if (counter.lastVetoReason != null) {
+            lastVetoReason = counter.lastVetoReason
+          }
+          if (match != null) {
+            val overlapsRejectedAudio =
+              lastPhraseMismatchEndNs > 0L &&
+                match.startNs <= lastPhraseMismatchEndNs + 250_000_000L &&
+                match.endNs >= lastPhraseMismatchStartNs - 250_000_000L
+            if (overlapsRejectedAudio) {
+              // Spoken phrase was rejected as a different tasbih pattern;
+              // do not count its simultaneous lip movement either.
+              lastVetoReason = "phrase_mismatch"
+            } else {
+              lastLipDist = 0f
+              val results = engine.onMatch(
+                FusionMatch(
+                  modality = Modality.LIP,
+                  startNs = match.startNs,
+                  endNs = match.endNs,
+                  confidence = match.confidence,
+                  durationMs = match.durationMs,
+                )
               )
-            )
-            handleFusionResults(results)
+              handleFusionResults(results)
+            }
           }
         }
       }

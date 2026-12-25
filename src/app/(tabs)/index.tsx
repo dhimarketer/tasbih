@@ -192,6 +192,11 @@ export default function CounterScreen() {
             Haptics.selectionAsync().catch(() => {});
           }}
         />
+        {status.cameraError ? (
+          <Text style={styles.cameraErrorText} numberOfLines={2}>
+            Camera: {status.cameraError}
+          </Text>
+        ) : null}
       </View>
 
       <View style={styles.controls}>
@@ -263,6 +268,7 @@ export default function CounterScreen() {
           diagnostic={diagnostics}
           audioThreshold={0.4}
           lipThreshold={0.35}
+          cameraFps={status.cameraFps}
         />
       ) : null}
 
@@ -406,6 +412,15 @@ const styles = StyleSheet.create({
   },
   statusWrap: {
     paddingVertical: spacing.lg,
+    alignItems: 'center',
+    gap: 6,
+  },
+  cameraErrorText: {
+    color: colors.warning,
+    fontSize: 11,
+    fontWeight: '600',
+    textAlign: 'center',
+    paddingHorizontal: spacing.lg,
   },
   controls: {
     paddingHorizontal: spacing.lg,

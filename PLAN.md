@@ -233,14 +233,16 @@ When a tasbih has no stored template, `template = null` still supports `Auto` / 
 #### F. Uncalibrated Lips-Only Counter (`LipUtteranceCounter.kt`)
 When no template is stored, lips-only and silent Auto counting use a zero-calibration, FPS-independent mouth-articulation burst counter over `LipLandmarkExtractor` frames:
 - **Lip activity signal**: `LipLandmarkExtractor` emits `instantMotionRms` (per-frame velocity over the 6 primary articulators) and `articulationActivity = max(instantMotionRms, 0.45 * articulationDev)` where `articulationDev` is baseline-centered displacement RMS of 8 articulator dims (0,1,8,10,11,12,16,17). `lipMotionRms` is time-bounded to ~300 ms so 8–30 FPS cameras behave consistently. The resting baseline converges whenever `lipMotionRms < 0.015` (never gated on displacement) so an initially offset baseline cannot permanently suppress activity.
-- **Time-based hysteresis segmentation**: onset when `articulationActivity >= onsetActivity` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based (`onsetHoldMs`, `offsetHoldMs`) rather than frame-count based.
+- **Adaptive noise floor**: a rolling ~2.5 s window of quiet `articulationActivity` samples (only below `1.8 × onsetActivity`) yields a 10th-percentile resting floor; effective onset = `max(onsetActivity, 2.2 × floor)`, effective offset = `max(offsetActivity, 1.6 × floor)`, effective min peak = `max(minPeakMotion, 2.2 × floor)` so high device/MediaPipe jitter can never cause an endless long-speech abort or suppress real mouthing.
+- **Time-based hysteresis segmentation**: onset when `articulationActivity >= effectiveOnset` while `quality >= minVisualQuality * 0.7`; hold/end windows are time-based (`onsetHoldMs`, `offsetHoldMs`) rather than frame-count based.
+- **Calibrated sessions too**: generic lip-burst counting is also used when a template exists, so silent lip reading does not silently fail on stale/mismatched lip templates.
 - **Artifact vetoes**: completed segments run through `LipArtifactFilter.evaluateWithQuality(...)` to reject yawns, static smiles, flat-line motion, and low visual quality; peak energy includes `articulationActivity` so slow silent mouthing is not rejected as flat-line. Segments `< minDurationMs` or `> maxDurationMs` are rejected, and long continuous movement aborts until lips return to rest.
 - **Sensitivity presets**:
   | Preset | onsetActivity | offsetActivity | onsetHoldMs | offsetHoldMs | minDurationMs | maxDurationMs | minPeakMotion | minVisualQuality |
   |---|---|---|---|---|---|---|---|---|
-  | `strict` | 0.018 | 0.009 | 90 | 230 | 220 | 4500 | 0.015 | 0.30 |
-  | `balanced` | 0.010 | 0.005 | 50 | 200 | 140 | 4500 | 0.008 | 0.20 |
-  | `relaxed` | 0.007 | 0.0035 | 40 | 160 | 110 | 5000 | 0.005 | 0.15 |
+  | `strict` | 0.018 | 0.009 | 90 | 230 | 220 | 4500 | 0.015 | 0.25 |
+  | `balanced` | 0.010 | 0.005 | 50 | 200 | 140 | 4500 | 0.008 | 0.12 |
+  | `relaxed` | 0.007 | 0.0035 | 40 | 160 | 110 | 5000 | 0.005 | 0.08 |
 - **Fusion**: emitted as `Modality.LIP` matches; in `AUTO`, overlapping audible + lip bursts merge to one `audio+lip` count, and audio matches still use the still-lips veto via `lipHistory`. Camera luma falls back to the last computed frame value instead of `0f` when metadata is briefly missing, preventing visual-quality blackout.
 
 #### G. Zero-Calibration Auto Phrase Pattern Matcher (`AutoPhraseMatcher.kt`)
@@ -772,9 +774,9 @@ Run on a physical Android device (`./build.sh --install`) with Diagnostic HUD en
 
 ---
 
-## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.4) & Further Development Roadmap
+## 12. Audit Findings, Applied Fixes (v0.1.2–v0.1.5) & Further Development Roadmap
 
-### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.4`
+### 12.1 Post-Install Device Audit Findings & Fixes Already Applied in `0.1.2`–`0.1.5`
 
 An on-device review after `0.1.0` / `0.1.1` / `0.1.2` identified the following real-world issues — all of which have been implemented through `0.1.3` (do **not** revert these changes). Pure-Kotlin components (`VoiceUtteranceCounter`, `LipUtteranceCounter`, `LipLandmarkExtractor`, `SubsequenceDtwMatcher`, `TemplateBuilder`) have unit-test coverage; camera, module lifecycle, and UI fixes are verified by build/typecheck and the on-device checklist rather than automated tests.
 

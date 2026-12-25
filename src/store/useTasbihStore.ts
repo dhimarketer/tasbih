@@ -404,7 +404,7 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
         verificationMode: false,
         verificationTemplate: null,
         verificationCount: 0,
-        error: null,
+        error: perms.error ?? null,
       });
       return true;
     } catch (e) {
@@ -442,19 +442,17 @@ export const useTasbihStore = create<TasbihState>((set, get) => ({
   },
 
   setMode: async (mode) => {
-    const state = get();
-
-    let targetMode = mode;
-    if (state.running) {
-      const perms = await ensureDetectorPermissions(mode);
-      if (!perms.granted) {
-        set({ error: perms.error ?? 'Required permission was denied.' });
-        return;
-      }
-      targetMode = perms.effectiveMode;
+    // Request any missing permissions immediately when a mode containing the
+    // camera/mic is selected (even while paused) so the prompt is visible and
+    // Lips/Auto never silently stay in voice-only mode.
+    const perms = await ensureDetectorPermissions(mode);
+    if (!perms.granted) {
+      set({ error: perms.error ?? 'Required permission was denied.' });
+      return;
     }
+    const targetMode = perms.effectiveMode;
 
-    set({ mode: targetMode, error: null });
+    set({ mode: targetMode, error: perms.error ?? null });
     await TasbihDetector.setMode(targetMode).catch(() => {});
   },
 

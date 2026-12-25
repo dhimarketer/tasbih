@@ -47,6 +47,14 @@ class LipUtteranceCounter(
   private val frames = ArrayList<LipLandmarkExtractor.LipFeatureFrame>(64)
   private val qualities = ArrayList<Float>(64)
 
+  // Rolling ~2.5 s window of raw articulationActivity used to estimate the
+  // device's resting noise floor (20th percentile). This makes onset/offset
+  // thresholds adapt to camera/MediaPipe jitter so a noisy resting signal can
+  // never keep the counter stuck in an endless "long speech" abort.
+  private val activityWindow = FloatArray(64)
+  private var activityIndex = 0
+  private var activityCount = 0
+
   var lastVetoReason: String? = null
     private set
 
@@ -65,7 +73,24 @@ class LipUtteranceCounter(
     peakActivity = 0f
     frames.clear()
     qualities.clear()
+    activityIndex = 0
+    activityCount = 0
     lastVetoReason = null
+  }
+
+  private fun pushActivity(activity: Float) {
+    activityWindow[activityIndex] = activity
+    activityIndex = (activityIndex + 1) % activityWindow.size
+    if (activityCount < activityWindow.size) activityCount++
+  }
+
+  private fun noiseFloor(): Float {
+    if (activityCount < 8) return 0f
+    val sorted = FloatArray(activityCount) { activityWindow[it] }
+    sorted.sort()
+    // 10th percentile = quiet resting activity, robust to movement spikes.
+    val idx = ((activityCount - 1) * 0.10f).toInt().coerceIn(0, activityCount - 1)
+    return sorted[idx]
   }
 
   /**
@@ -82,9 +107,19 @@ class LipUtteranceCounter(
     val ts = frame.timestampNs
     val activity = frame.articulationActivity
     val motion = max(frame.instantMotionRms, frame.lipMotionRms)
+    // Feed the noise-floor window only with quiet/idle samples. Active speech
+    // peaks must never raise the floor (otherwise continuous talking would
+    // break abort logic or suppress the very phrase that is being learned).
+    if (!abortedLongSpeech && activity < p.onsetActivity * 1.8f) {
+      pushActivity(activity)
+    }
+    val floor = noiseFloor()
+    val effOnset = max(p.onsetActivity, floor * 2.2f)
+    val effOffset = max(p.offsetActivity, floor * 1.6f)
+    val effMinPeak = max(p.minPeakMotion, floor * 2.2f)
 
     if (abortedLongSpeech) {
-      if (activity < p.offsetActivity) {
+      if (activity < effOffset) {
         if (restSinceNs == 0L) restSinceNs = ts
         if ((ts - restSinceNs) / 1_000_000f >= p.offsetHoldMs) {
           abortedLongSpeech = false
@@ -98,7 +133,7 @@ class LipUtteranceCounter(
     }
 
     if (!inUtterance) {
-      if (activity >= p.onsetActivity && quality >= p.minVisualQuality * 0.7f) {
+      if (activity >= effOnset && quality >= p.minVisualQuality * 0.7f) {
         if (activeSinceNs == 0L) {
           activeSinceNs = ts
           frames.clear()
@@ -129,7 +164,7 @@ class LipUtteranceCounter(
     }
 
     // Inside an active lip articulation segment.
-    if (activity >= p.offsetActivity) {
+    if (activity >= effOffset) {
       restSinceNs = 0L
       lastActiveNs = ts
       peakMotion = max(peakMotion, motion)
@@ -180,7 +215,7 @@ class LipUtteranceCounter(
       lastVetoReason = "duration"
       return null
     }
-    if (peak < p.minPeakMotion || segFrames.size < 2) {
+    if (peak < effMinPeak || segFrames.size < 2) {
       lastVetoReason = "low_motion"
       return null
     }
@@ -189,7 +224,7 @@ class LipUtteranceCounter(
     // relaxed mode since peakMotion already verified real articulation above).
     val veto = artifactFilter.evaluateWithQuality(segFrames, segQualities, templateMeanMotion = 0f)
     if (!veto.passed) {
-      val relaxedFlatOk = veto.reason == "flat_line" && peak >= p.minPeakMotion && veto.meanQuality >= p.minVisualQuality
+      val relaxedFlatOk = veto.reason == "flat_line" && peak >= effMinPeak && veto.meanQuality >= p.minVisualQuality
       val relaxedQualityOk = veto.reason == "low_visual_quality" && veto.meanQuality >= p.minVisualQuality
       if (!relaxedFlatOk && !relaxedQualityOk) {
         lastVetoReason = veto.reason
@@ -216,7 +251,7 @@ class LipUtteranceCounter(
       minDurationMs = 220f,
       maxDurationMs = 4500f,
       minPeakMotion = 0.015f,
-      minVisualQuality = 0.30f,
+      minVisualQuality = 0.25f,
     )
     "relaxed" -> Params(
       onsetActivity = 0.007f,
@@ -226,7 +261,7 @@ class LipUtteranceCounter(
       minDurationMs = 110f,
       maxDurationMs = 5000f,
       minPeakMotion = 0.005f,
-      minVisualQuality = 0.15f,
+      minVisualQuality = 0.08f,
     )
     else -> Params(
       onsetActivity = 0.010f,
@@ -236,7 +271,7 @@ class LipUtteranceCounter(
       minDurationMs = 140f,
       maxDurationMs = 4500f,
       minPeakMotion = 0.008f,
-      minVisualQuality = 0.20f,
+      minVisualQuality = 0.12f,
     )
   }
 }

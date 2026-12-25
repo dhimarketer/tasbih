@@ -126,6 +126,19 @@ class LipUtteranceCounterTest {
   }
 
   @Test
+  fun adaptsToNoisyRestingSignalAndStillCountsMovement() {
+    val counter = LipUtteranceCounter("balanced")
+    var t = 0
+    val matches = ArrayList<LipUtteranceCounter.LipUtteranceMatch>()
+    // Resting camera/landmark jitter above the static onset threshold: must not
+    // get stuck in an endless long-speech abort.
+    matches += feed(counter, t, 12, motion = 0.012f); t += 12
+    matches += feed(counter, t, 15, motion = 0.06f); t += 15
+    matches += feed(counter, t, 12, motion = 0.012f)
+    assertEquals(1, matches.size)
+  }
+
+  @Test
   fun relaxedCountsSubtleWhisperMovementThatStrictRejects() {
     val strict = LipUtteranceCounter("strict")
     val relaxed = LipUtteranceCounter("relaxed")

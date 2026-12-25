@@ -8,6 +8,7 @@ interface DiagnosticOverlayProps {
   diagnostic: DiagnosticEvent | null;
   lipThreshold: number;
   audioThreshold: number;
+  cameraFps?: number;
 }
 
 function fmt(n: number, digits = 2): string {
@@ -19,12 +20,14 @@ export function DiagnosticOverlay({
   diagnostic,
   lipThreshold,
   audioThreshold,
+  cameraFps,
 }: DiagnosticOverlayProps) {
   const d = diagnostic;
   return (
     <View style={styles.panel} pointerEvents="none">
       <Text style={styles.title}>DIAGNOSTIC HUD</Text>
       <View style={styles.grid}>
+        <Text style={styles.cell}>cam {fmt(cameraFps ?? 0, 0)} fps</Text>
         <Text style={styles.cell}>vad {fmt(d?.vadProb ?? 0)}</Text>
         <Text style={styles.cell}>
           aDtw {fmt(d?.audioDtwDist ?? 0)}/{fmt(d?.audioThreshold ?? audioThreshold)}

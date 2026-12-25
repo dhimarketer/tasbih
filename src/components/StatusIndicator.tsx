@@ -47,7 +47,9 @@ export function StatusIndicator({ status, mode, onCycleMode, modeLocked }: Statu
     <View style={styles.row}>
       <View style={styles.lipsWrap}>
         <View style={[styles.dot, { backgroundColor: dotColor }]} />
-        <Text style={styles.lipsText}>{lipsLabel(status.lipsState)}</Text>
+        <Text style={styles.lipsText}>
+          {status.lipsState === 'disabled' && mode !== 'mic' ? 'No Camera' : lipsLabel(status.lipsState)}
+        </Text>
       </View>
       <Pressable
         onPress={modeLocked ? undefined : onCycleMode}
